@@ -371,6 +371,13 @@ Opt-in extras: `HAVE_ECC_ENCRYPT` (ECIES), `HAVE_ECC_CDH` (cofactor DH),
 `HAVE_COMP_KEY` (point compression), `WOLFSSL_VALIDATE_ECC_IMPORT` and
 `WOLFSSL_VALIDATE_ECC_KEYGEN`.
 
+`HAVE_ECC_SCHNORR` adds EC Schnorr signatures in the TPM 2.0 format and the
+split sign step used by ECDAA. `./configure --enable-wolftpm` turns it on. It
+needs software ECC, `ECC_SHAMIR` and the hash wrapper, and is not available with
+`WOLFSSL_SP_MATH` or FIPS. The private key is split into random shares for every
+signature. The arithmetic is also constant time, except with
+`USE_INTEGER_HEAP_MATH`.
+
 Speed and memory:
 
 | Define | Effect | Default |

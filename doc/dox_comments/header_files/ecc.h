@@ -664,6 +664,327 @@ int wc_ecc_verify_hash_ex(mp_int *r, mp_int *s, const byte* hash,
 /*!
     \ingroup ECC
 
+    \brief Signs a message digest with EC Schnorr in the format of TPM 2.0
+    (Part 1, EC Schnorr). The challenge r is the hash of the x ordinate of the
+    nonce point followed by the digest, cut to the length of the order. The
+    proof is s = k + r * d mod n. Both are written big-endian and padded to the
+    length of the order. Requires HAVE_ECC_SCHNORR (--enable-eccschnorr, or
+    --enable-wolftpm).
+
+    The private key must be in memory. A key held by a device is not supported.
+    The private key is split into random shares for every signature. The
+    arithmetic is also constant time, except when wolfSSL is built with
+    USE_INTEGER_HEAP_MATH.
+
+    \return 0 Returned on success.
+    \return ECC_BAD_ARG_E Returned if a pointer is NULL, or the key has no
+    private key or no valid curve.
+    \return BAD_LENGTH_E Returned if digestSz is zero or more than
+    WC_MAX_DIGEST_SIZE.
+    \return BUFFER_E Returned if r or s is too small. rSz and sSz are set to
+    the length required.
+    \return ECC_PRIV_KEY_E Returned if the private key is out of range or is
+    held by a device.
+    \return MEMORY_E Returned if dynamic memory allocation fails.
+
+    \param digest The message digest to sign.
+    \param digestSz The length of the message digest in bytes.
+    \param hashType The hash algorithm used to compute r.
+    \param rng The random number generator.
+    \param key The ECC private key to sign with.
+    \param r The buffer to hold the challenge.
+    \param rSz On in, the size of r. On out, the length of r.
+    \param s The buffer to hold the proof.
+    \param sSz On in, the size of s. On out, the length of s.
+
+    _Example_
+    \code
+    ecc_key key;
+    WC_RNG rng;
+    byte digest[WC_SHA256_DIGEST_SIZE]; // initialize with message digest
+    byte r[32], s[32]; // for P-256
+    word32 rSz = sizeof(r), sSz = sizeof(s);
+    int ret;
+
+    // initialize rng and initialize key with a P-256 private key
+    ret = wc_ecc_schnorr_sign(digest, sizeof(digest), WC_HASH_TYPE_SHA256,
+        &rng, &key, r, &rSz, s, &sSz);
+    if (ret != 0) {
+        // error generating signature
+    }
+    \endcode
+
+    \sa wc_ecc_schnorr_sign_ex
+    \sa wc_ecc_schnorr_verify
+    \sa wc_ecc_schnorr_split_sign
+*/
+
+int wc_ecc_schnorr_sign(const byte* digest, word32 digestSz,
+                        enum wc_HashType hashType, WC_RNG* rng, ecc_key* key,
+                        byte* r, word32* rSz, byte* s, word32* sSz);
+
+/*!
+    \ingroup ECC
+
+    \brief Signs a message digest with EC Schnorr as wc_ecc_schnorr_sign() does,
+    with the signature returned as multi-precision integers. r is not reduced
+    by the order.
+
+    \return 0 Returned on success.
+    \return ECC_BAD_ARG_E Returned if a pointer is NULL, r and s are the same,
+    or the key has no private key or no valid curve.
+    \return BAD_LENGTH_E Returned if digestSz is zero or more than
+    WC_MAX_DIGEST_SIZE.
+    \return ECC_PRIV_KEY_E Returned if the private key is out of range or is
+    held by a device.
+    \return MEMORY_E Returned if dynamic memory allocation fails.
+
+    \param digest The message digest to sign.
+    \param digestSz The length of the message digest in bytes.
+    \param hashType The hash algorithm used to compute r.
+    \param rng The random number generator.
+    \param key The ECC private key to sign with.
+    \param r The initialized mp_int to hold the challenge.
+    \param s The initialized mp_int to hold the proof.
+
+    _Example_
+    \code
+    ecc_key key;
+    WC_RNG rng;
+    mp_int r, s;
+    byte digest[WC_SHA256_DIGEST_SIZE]; // initialize with message digest
+    int ret;
+
+    // initialize rng, r and s, and initialize key with a private key
+    ret = wc_ecc_schnorr_sign_ex(digest, sizeof(digest), WC_HASH_TYPE_SHA256,
+        &rng, &key, &r, &s);
+    if (ret != 0) {
+        // error generating signature
+    }
+    \endcode
+
+    \sa wc_ecc_schnorr_sign
+    \sa wc_ecc_schnorr_verify_ex
+*/
+
+int wc_ecc_schnorr_sign_ex(const byte* digest, word32 digestSz,
+                           enum wc_HashType hashType, WC_RNG* rng,
+                           ecc_key* key, mp_int* r, mp_int* s);
+
+/*!
+    \ingroup ECC
+
+    \brief Computes the second half of a split signature:
+    s = commit + challenge * d mod n. ECDAA uses this, where the point of the
+    commit value is published before the challenge is known. The challenge is
+    reduced by the order.
+
+    WARNING: A commit value must be random, secret and used for one challenge
+    only. Two results with the same commit value and different challenges reveal
+    the private key. This function cannot detect that. The caller must prevent
+    it.
+
+    \return 0 Returned on success.
+    \return ECC_BAD_ARG_E Returned if a pointer is NULL, or the key has no
+    private key or no valid curve.
+    \return ECC_OUT_OF_RANGE_E Returned if the commit value is not in the range
+    1..n-1.
+    \return BAD_LENGTH_E Returned if the commit value is longer than the order
+    or the challenge is longer than both WC_MAX_DIGEST_SIZE and the order.
+    \return BUFFER_E Returned if s is too small. sSz is set to the length
+    required.
+    \return ECC_PRIV_KEY_E Returned if the private key is out of range or is
+    held by a device.
+    \return MP_ZERO_E Returned if the result is zero. The commit value must not
+    be used again.
+    \return MEMORY_E Returned if dynamic memory allocation fails.
+
+    \param commit The secret commit value, big-endian.
+    \param commitSz The length of the commit value in bytes.
+    \param challenge The challenge, big-endian.
+    \param challengeSz The length of the challenge in bytes.
+    \param rng The random number generator.
+    \param key The ECC private key to sign with.
+    \param s The buffer to hold the result, padded to the length of the order.
+    \param sSz On in, the size of s. On out, the length of s.
+
+    _Example_
+    \code
+    ecc_key key;
+    WC_RNG rng;
+    byte commit[32]; // secret value whose point was published
+    byte challenge[WC_SHA256_DIGEST_SIZE]; // challenge for the commit point
+    byte s[32]; // for P-256
+    word32 sSz = sizeof(s);
+    int ret;
+
+    // initialize rng and initialize key with a P-256 private key
+    ret = wc_ecc_schnorr_split_sign(commit, sizeof(commit), challenge,
+        sizeof(challenge), &rng, &key, s, &sSz);
+    // never use commit again, whatever the result
+    ForceZero(commit, sizeof(commit));
+    if (ret != 0) {
+        // error computing the result
+    }
+    \endcode
+
+    \sa wc_ecc_schnorr_split_sign_ex
+    \sa wc_ecc_schnorr_sign
+*/
+
+int wc_ecc_schnorr_split_sign(const byte* commit, word32 commitSz,
+                              const byte* challenge, word32 challengeSz,
+                              WC_RNG* rng, ecc_key* key, byte* s, word32* sSz);
+
+/*!
+    \ingroup ECC
+
+    \brief Computes the second half of a split signature as
+    wc_ecc_schnorr_split_sign() does, with multi-precision integers.
+
+    WARNING: A commit value must be random, secret and used for one challenge
+    only. Two results with the same commit value and different challenges reveal
+    the private key. This function cannot detect that. The caller must prevent
+    it.
+
+    \return 0 Returned on success.
+    \return ECC_BAD_ARG_E Returned if a pointer is NULL, s is the same as commit
+    or challenge, or the key has no private key or no valid curve.
+    \return ECC_OUT_OF_RANGE_E Returned if the commit value is not in the range
+    1..n-1 or the challenge is negative.
+    \return ECC_PRIV_KEY_E Returned if the private key is out of range or is
+    held by a device.
+    \return MP_ZERO_E Returned if the result is zero. The commit value must not
+    be used again.
+    \return MEMORY_E Returned if dynamic memory allocation fails.
+
+    \param commit The secret commit value.
+    \param challenge The challenge.
+    \param rng The random number generator.
+    \param key The ECC private key to sign with.
+    \param s The initialized mp_int to hold the result.
+
+    _Example_
+    \code
+    ecc_key key;
+    WC_RNG rng;
+    mp_int commit, challenge, s;
+    int ret;
+
+    // initialize rng and s, set commit and challenge, and initialize key with a
+    // private key
+    ret = wc_ecc_schnorr_split_sign_ex(&commit, &challenge, &rng, &key, &s);
+    // never use commit again, whatever the result
+    mp_forcezero(&commit);
+    if (ret != 0) {
+        // error computing the result
+    }
+    \endcode
+
+    \sa wc_ecc_schnorr_split_sign
+*/
+
+int wc_ecc_schnorr_split_sign_ex(mp_int* commit, mp_int* challenge,
+                                 WC_RNG* rng, ecc_key* key, mp_int* s);
+
+/*!
+    \ingroup ECC
+
+    \brief Verifies an EC Schnorr signature in the format of TPM 2.0. The result
+    is written to res: 1 is valid, 0 is invalid. Do not use the return value to
+    test for a valid signature. Only use res.
+
+    \return 0 Returned on success, even if the signature is not valid.
+    \return ECC_BAD_ARG_E Returned if a pointer is NULL, or the key has no
+    public key or no valid curve.
+    \return BAD_LENGTH_E Returned if r or s is longer than the order, or
+    digestSz is zero or more than WC_MAX_DIGEST_SIZE.
+    \return MEMORY_E Returned if dynamic memory allocation fails.
+
+    \param r The challenge, big-endian.
+    \param rSz The length of r in bytes.
+    \param s The proof, big-endian.
+    \param sSz The length of s in bytes.
+    \param digest The message digest that was signed.
+    \param digestSz The length of the message digest in bytes.
+    \param hashType The hash algorithm used to compute r.
+    \param res Set to 1 when the signature is valid and 0 otherwise.
+    \param key The ECC public key to verify with.
+
+    _Example_
+    \code
+    ecc_key key;
+    byte digest[WC_SHA256_DIGEST_SIZE]; // initialize with message digest
+    byte r[32], s[32]; // initialize with signature
+    int ret, verified = 0;
+
+    // initialize key with the public key of the signer
+    ret = wc_ecc_schnorr_verify(r, sizeof(r), s, sizeof(s), digest,
+        sizeof(digest), WC_HASH_TYPE_SHA256, &verified, &key);
+    if (ret != 0) {
+        // error performing verification
+    }
+    else if (verified == 0) {
+        // the signature is invalid
+    }
+    \endcode
+
+    \sa wc_ecc_schnorr_verify_ex
+    \sa wc_ecc_schnorr_sign
+*/
+
+int wc_ecc_schnorr_verify(const byte* r, word32 rSz, const byte* s, word32 sSz,
+                          const byte* digest, word32 digestSz,
+                          enum wc_HashType hashType, int* res, ecc_key* key);
+
+/*!
+    \ingroup ECC
+
+    \brief Verifies an EC Schnorr signature as wc_ecc_schnorr_verify() does,
+    with the signature passed as multi-precision integers. Only use res to test
+    for a valid signature.
+
+    \return 0 Returned on success, even if the signature is not valid.
+    \return ECC_BAD_ARG_E Returned if a pointer is NULL, or the key has no
+    public key or no valid curve.
+    \return BAD_LENGTH_E Returned if digestSz is zero or more than
+    WC_MAX_DIGEST_SIZE.
+    \return MEMORY_E Returned if dynamic memory allocation fails.
+
+    \param r The challenge.
+    \param s The proof.
+    \param digest The message digest that was signed.
+    \param digestSz The length of the message digest in bytes.
+    \param hashType The hash algorithm used to compute r.
+    \param res Set to 1 when the signature is valid and 0 otherwise.
+    \param key The ECC public key to verify with.
+
+    _Example_
+    \code
+    ecc_key key;
+    mp_int r, s; // initialize with signature
+    byte digest[WC_SHA256_DIGEST_SIZE]; // initialize with message digest
+    int ret, verified = 0;
+
+    // initialize key with the public key of the signer
+    ret = wc_ecc_schnorr_verify_ex(&r, &s, digest, sizeof(digest),
+        WC_HASH_TYPE_SHA256, &verified, &key);
+    if ((ret != 0) || (verified == 0)) {
+        // the signature is invalid
+    }
+    \endcode
+
+    \sa wc_ecc_schnorr_verify
+    \sa wc_ecc_schnorr_sign_ex
+*/
+
+int wc_ecc_schnorr_verify_ex(mp_int* r, mp_int* s, const byte* digest,
+                             word32 digestSz, enum wc_HashType hashType,
+                             int* res, ecc_key* key);
+
+/*!
+    \ingroup ECC
+
     \brief This function initializes an ecc_key object for future
     use with message verification or key negotiation.
 

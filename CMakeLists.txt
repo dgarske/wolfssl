@@ -2036,6 +2036,32 @@ if(WOLFSSL_ECC)
     endif()
 endif()
 
+# EC Schnorr
+# All-crypto includes it only when the build supports it.
+set(ECC_SCHNORR_DEFAULT "no")
+if(WOLFSSL_ALL_CRYPTO AND WOLFSSL_ECC AND WOLFSSL_ECCSHAMIR AND
+        NOT WOLFSSL_LOW_RESOURCE AND NOT WOLFSSL_FIPS)
+    set(ECC_SCHNORR_DEFAULT "yes")
+endif()
+add_option("WOLFSSL_ECC_SCHNORR"
+    "Enable EC Schnorr signatures in TPM 2.0 format (default: disabled)"
+    "${ECC_SCHNORR_DEFAULT}" "yes;no")
+
+if(WOLFSSL_ECC_SCHNORR)
+    if(NOT WOLFSSL_ECC)
+        message(FATAL_ERROR "cannot enable EC Schnorr without enabling ECC.")
+    endif()
+    if(NOT WOLFSSL_ECCSHAMIR OR WOLFSSL_LOW_RESOURCE)
+        message(FATAL_ERROR
+            "EC Schnorr requires ECC Shamir without low resource.")
+    endif()
+    if(WOLFSSL_FIPS)
+        message(FATAL_ERROR "EC Schnorr is not available with FIPS.")
+    endif()
+
+    list(APPEND WOLFSSL_DEFINITIONS "-DHAVE_ECC_SCHNORR")
+endif()
+
 # ECCSI
 add_option("WOLFSSL_ECCSI"
     "Enable ECCSI (default: disabled)"

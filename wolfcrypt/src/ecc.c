@@ -39,6 +39,7 @@
 Possible ECC enable options:
  * HAVE_ECC:            Overall control of ECC                  default: on
  * HAVE_ECC_ENCRYPT:    ECC encrypt/decrypt w/AES and HKDF      default: off
+ * HAVE_ECC_SCHNORR:    EC Schnorr sign/verify, TPM 2.0 format  default: off
  * HAVE_ECC_SIGN:       ECC sign                                default: on
  * HAVE_ECC_VERIFY:     ECC verify                              default: on
  * HAVE_ECC_DHE:        ECC build shared secret                 default: on
@@ -2150,6 +2151,39 @@ WC_MAYBE_UNUSED static int mp_mont_mul_ct(mp_int* a, mp_int* b, mp_int* m,
     return err;
 }
 #endif
+
+#ifdef ECC_HAVE_MONT_MUL_CT
+/* Multiply two numbers modulo the order of the curve: r = a * b mod n
+ *
+ * Constant time - values are derived from the private key and nonce.
+ * Uses constant time Montgomery multiplication twice instead of a division
+ * based reduction. Operands are padded to the length of the order so that the
+ * operations don't depend on the number of leading zero digits:
+ *   r = (a * b) / R mod n
+ *   r = (r * R^2) / R mod n = a * b mod n
+ *
+ * a and b must be less than n.
+ *
+ * @param [in]  a      First operand.
+ * @param [in]  b      Second operand.
+ * @param [in]  order  Order of the curve - n.
+ * @param [in]  mp     Montgomery multiplier for order.
+ * @param [in]  norm2  R^2 mod n.
+ * @param [out] r      Result. May be the same as a or b.
+ * @return  MP_OKAY on success.
+ */
+WC_MAYBE_UNUSED static int ecc_mulmod_order_ct(mp_int* a, mp_int* b,
+    mp_int* order, mp_digit mp, mp_int* norm2, mp_int* r)
+{
+    /* r = a.b / R mod n */
+    int err = mp_mont_mul_ct(a, b, order, mp, r);
+    /* r = (a.b / R).R^2 / R mod n = a.b mod n */
+    if (err == MP_OKAY)
+        err = mp_mont_mul_ct(r, norm2, order, mp, r);
+
+    return err;
+}
+#endif /* ECC_HAVE_MONT_MUL_CT */
 
 
 #if !defined(WOLFSSL_ATECC508A) && !defined(WOLFSSL_ATECC608A) && \
@@ -7775,37 +7809,6 @@ int wc_ecc_sign_hash_ex(const byte* in, word32 inlen, WC_RNG* rng,
       !defined(WOLFSSL_KCAPI_ECC) && \
       !defined(WOLFSSL_NO_ECC_SW)
 #ifndef WOLFSSL_SP_MATH
-/* Multiply two numbers modulo the order of the curve: r = a * b mod n
- *
- * Constant time - values are derived from the private key and nonce.
- * Uses constant time Montgomery multiplication twice instead of a division
- * based reduction. Operands are padded to the length of the order so that the
- * operations don't depend on the number of leading zero digits:
- *   r = (a * b) / R mod n
- *   r = (r * R^2) / R mod n = a * b mod n
- *
- * a and b must be less than n.
- *
- * @param [in]  a      First operand.
- * @param [in]  b      Second operand.
- * @param [in]  order  Order of the curve - n.
- * @param [in]  mp     Montgomery multiplier for order.
- * @param [in]  norm2  R^2 mod n.
- * @param [out] r      Result. May be the same as a or b.
- * @return  MP_OKAY on success.
- */
-static int ecc_mulmod_order_ct(mp_int* a, mp_int* b, mp_int* order,
-    mp_digit mp, mp_int* norm2, mp_int* r)
-{
-    /* r = a.b / R mod n */
-    int err = mp_mont_mul_ct(a, b, order, mp, r);
-    /* r = (a.b / R).R^2 / R mod n = a.b mod n */
-    if (err == MP_OKAY)
-        err = mp_mont_mul_ct(r, norm2, order, mp, r);
-
-    return err;
-}
-
 static int ecc_sign_hash_sw(ecc_key* key, ecc_key* pubkey, WC_RNG* rng,
                             ecc_curve_spec* curve, mp_int* e, mp_int* r,
                             mp_int* s)
@@ -10898,6 +10901,864 @@ int wc_ecc_verify_hash_ex(mp_int *r, mp_int *s, const byte* hash,
 }
 #endif /* WOLF_CRYPTO_CB_ONLY_ECC */
 #endif /* HAVE_ECC_VERIFY */
+
+#ifdef HAVE_ECC_SCHNORR
+
+/* Not defined when ECC operations are performed by hardware only. */
+#ifndef HAVE_ECC_MAKE_PUB
+    #error "EC Schnorr (HAVE_ECC_SCHNORR) requires software ECC"
+#endif
+
+/* Compute the challenge: hash(x || digest) cut to the length of the order.
+ *
+ * @param [in]  hashType  Hash algorithm.
+ * @param [in]  x         X ordinate of the nonce point.
+ * @param [in]  xLen      Length of the prime in bytes.
+ * @param [in]  digest    Message digest.
+ * @param [in]  digestSz  Length of the message digest in bytes.
+ * @param [in]  orderSz   Length of the order in bytes.
+ * @param [out] r         Challenge - not reduced by the order.
+ * @param [in]  heap      Dynamic memory hint.
+ * @return  MP_OKAY on success.
+ */
+static int ecc_schnorr_challenge(enum wc_HashType hashType, mp_int* x,
+    int xLen, const byte* digest, word32 digestSz, word32 orderSz, mp_int* r,
+    void* heap)
+{
+    int err;
+    int hashSz;
+    byte buf[MAX_ECC_BYTES];
+    byte hash[WC_MAX_DIGEST_SIZE];
+    WC_DECLARE_VAR(hashAlg, wc_HashAlg, 1, heap);
+
+    hashSz = wc_HashGetDigestSize(hashType);
+    if (hashSz < 0) {
+        return hashSz;
+    }
+    if ((hashSz > (int)sizeof(hash)) || (xLen > (int)sizeof(buf))) {
+        return BUFFER_E;
+    }
+
+    WC_ALLOC_VAR_EX(hashAlg, wc_HashAlg, 1, heap, DYNAMIC_TYPE_HASHES,
+        return MEMORY_E);
+
+    err = wc_HashInit_ex(hashAlg, hashType, heap, INVALID_DEVID);
+    if (err == 0) {
+        /* x is secret when signing. */
+        err = mp_to_unsigned_bin_len_ct(x, buf, xLen);
+        if (err == 0) {
+            err = wc_HashUpdate(hashAlg, hashType, buf, (word32)xLen);
+        }
+        if (err == 0) {
+            err = wc_HashUpdate(hashAlg, hashType, digest, digestSz);
+        }
+        if (err == 0) {
+            err = wc_HashFinal(hashAlg, hashType, hash);
+        }
+        (void)wc_HashFree(hashAlg, hashType);
+    }
+    if (err == 0) {
+        err = mp_read_unsigned_bin(r, hash, min((word32)hashSz, orderSz));
+    }
+
+    WC_FREE_VAR_EX(hashAlg, heap, DYNAMIC_TYPE_HASHES);
+    return err;
+}
+
+/* Get the length of the order of the key's curve in bytes.
+ *
+ * @param [in]  key  ECC key.
+ * @param [out] len  Length of the order in bytes.
+ * @return  MP_OKAY on success.
+ * @return  ECC_BAD_ARG_E when the key has no valid curve.
+ */
+static int ecc_schnorr_order_len(const ecc_key* key, word32* len)
+{
+    int err;
+    DECLARE_CURVE_SPECS(1);
+
+    if ((wc_ecc_is_valid_idx(key->idx) == 0) || (key->dp == NULL)) {
+        return ECC_BAD_ARG_E;
+    }
+
+    ALLOC_CURVE_SPECS(1, err);
+    if (err == MP_OKAY) {
+        err = wc_ecc_curve_load(key->dp, &curve, ECC_CURVE_FIELD_ORDER);
+    }
+    if (err == MP_OKAY) {
+        *len = (word32)mp_unsigned_bin_size(curve->order);
+    }
+
+    wc_ecc_curve_free(curve);
+    FREE_CURVE_SPECS();
+    return err;
+}
+
+#ifdef HAVE_ECC_SIGN
+
+/* Write a number as a big-endian byte array of the length of the order.
+ *
+ * @param [in]      a      Number to write.
+ * @param [in]      len    Length of the order in bytes.
+ * @param [out]     out    Buffer to write to.
+ * @param [in, out] outSz  On in, size of buffer. On out, length of the order.
+ * @return  MP_OKAY on success.
+ */
+static int ecc_schnorr_export(mp_int* a, word32 len, byte* out, word32* outSz)
+{
+    int err = mp_to_unsigned_bin_len(a, out, (int)len);
+    if (err == MP_OKAY) {
+        *outSz = len;
+    }
+    return err;
+}
+
+/* Compute s = k + e * d mod n without revealing k or d.
+ *
+ * The private key is split into random shares, d = d1 + d2 mod n, so that no
+ * multiplication operates on the private key itself:
+ *   s = (k + e * d1) + e * d2 mod n
+ * Operations are constant time when the math library has a constant time
+ * Montgomery multiplication.
+ *
+ * k, e and d must be less than n.
+ *
+ * @param [in]  k      Nonce - secret.
+ * @param [in]  e      Challenge - public.
+ * @param [in]  d      Private key - secret.
+ * @param [in]  order  Order of the curve - n.
+ * @param [in]  rng    Random number generator.
+ * @param [in]  heap   Dynamic memory hint.
+ * @param [out] s      Result. May be the same as k or e.
+ * @return  MP_OKAY on success.
+ * @return  MEMORY_E when dynamic memory allocation fails.
+ */
+int wc_local_ecc_mul_add_order_ct(mp_int* k, mp_int* e, mp_int* d,
+    mp_int* order, WC_RNG* rng, void* heap, mp_int* s)
+{
+    int err = MP_OKAY;
+    mp_digit mp = 0;
+    DECL_MP_INT_SIZE_DYN(d1, MAX_ECC_BITS_USE, MAX_ECC_BITS_USE);
+    DECL_MP_INT_SIZE_DYN(d2, MAX_ECC_BITS_USE, MAX_ECC_BITS_USE);
+    DECL_MP_INT_SIZE_DYN(norm2, MAX_ECC_BITS_USE, MAX_ECC_BITS_USE);
+
+    (void)heap;
+
+    NEW_MP_INT_SIZE(d1, MAX_ECC_BITS_USE, heap, DYNAMIC_TYPE_ECC);
+    NEW_MP_INT_SIZE(d2, MAX_ECC_BITS_USE, heap, DYNAMIC_TYPE_ECC);
+    NEW_MP_INT_SIZE(norm2, MAX_ECC_BITS_USE, heap, DYNAMIC_TYPE_ECC);
+#ifdef MP_INT_SIZE_CHECK_NULL
+    if ((d1 == NULL) || (d2 == NULL) || (norm2 == NULL)) {
+        err = MEMORY_E;
+    }
+#endif
+    if (err == MP_OKAY) {
+        err = INIT_MP_INT_SIZE(d1, MAX_ECC_BITS_USE);
+    }
+    if (err == MP_OKAY) {
+        err = INIT_MP_INT_SIZE(d2, MAX_ECC_BITS_USE);
+    }
+    if (err == MP_OKAY) {
+        err = INIT_MP_INT_SIZE(norm2, MAX_ECC_BITS_USE);
+    }
+    if (err != MP_OKAY) {
+        /* Nothing secret stored yet. */
+        FREE_MP_INT_SIZE(norm2, heap, DYNAMIC_TYPE_ECC);
+        FREE_MP_INT_SIZE(d2, heap, DYNAMIC_TYPE_ECC);
+        FREE_MP_INT_SIZE(d1, heap, DYNAMIC_TYPE_ECC);
+        return err;
+    }
+#ifdef WOLFSSL_CHECK_MEM_ZERO
+    mp_memzero_add("wc_local_ecc_mul_add_order_ct d1", d1);
+    mp_memzero_add("wc_local_ecc_mul_add_order_ct d2", d2);
+#endif
+
+    /* norm2 = R^2 mod n */
+    err = mp_montgomery_setup(order, &mp);
+    if (err == MP_OKAY) {
+        err = mp_montgomery_calc_normalization(norm2, order);
+    }
+    if (err == MP_OKAY) {
+        err = mp_sqrmod(norm2, order, norm2);
+    }
+
+    /* d = d1 + d2 */
+    if (err == MP_OKAY) {
+        err = wc_ecc_gen_k(rng, mp_unsigned_bin_size(order), d1,
+            order);
+    }
+    if (err == MP_OKAY) {
+        err = mp_submod_ct(d, d1, order, d2);
+    }
+    /* d1 = e * d1, d2 = e * d2 */
+    if (err == MP_OKAY) {
+        err = ecc_mulmod_order_ct(d1, e, order, mp, norm2, d1);
+    }
+    if (err == MP_OKAY) {
+        err = ecc_mulmod_order_ct(d2, e, order, mp, norm2, d2);
+    }
+    /* s = (k + d1) + d2 */
+    if (err == MP_OKAY) {
+        err = mp_addmod_ct(k, d1, order, d1);
+    }
+    if (err == MP_OKAY) {
+        err = mp_addmod_ct(d1, d2, order, s);
+    }
+
+    mp_clear(norm2);
+    mp_forcezero(d2);
+    mp_forcezero(d1);
+    FREE_MP_INT_SIZE(norm2, heap, DYNAMIC_TYPE_ECC);
+    FREE_MP_INT_SIZE(d2, heap, DYNAMIC_TYPE_ECC);
+    FREE_MP_INT_SIZE(d1, heap, DYNAMIC_TYPE_ECC);
+#if !defined(WOLFSSL_SMALL_STACK) && defined(WOLFSSL_CHECK_MEM_ZERO)
+    mp_memzero_check(d2);
+    mp_memzero_check(d1);
+#endif
+
+    return err;
+}
+
+/* Check a secret scalar is in the range 1..n-1.
+ *
+ * @param [in] a      Scalar.
+ * @param [in] order  Order of the curve - n.
+ * @return  1 when in range and 0 otherwise.
+ */
+static int ecc_schnorr_in_range(mp_int* a, mp_int* order)
+{
+    return !mp_iszero((MP_INT_SIZE*)a) && !mp_isneg((MP_INT_SIZE*)a) &&
+        !ecc_k_too_long(a, mp_count_bits(order)) &&
+        (mp_cmp_ct(a, order, ((MP_INT_SIZE*)order)->used) == MP_LT);
+}
+
+/* Compute s = k + e * d mod n with the private key of an ECC key.
+ *
+ * @param [in]  k      Nonce - secret.
+ * @param [in]  e      Challenge, less than n.
+ * @param [in]  order  Order of the curve - n.
+ * @param [in]  rng    Random number generator.
+ * @param [in]  key    ECC key with a private key.
+ * @param [out] s      Result.
+ * @return  MP_OKAY on success.
+ * @return  ECC_PRIV_KEY_E when the private key is out of range or is held by a
+ *          device.
+ */
+static int ecc_schnorr_calc_s(mp_int* k, mp_int* e, mp_int* order, WC_RNG* rng,
+    ecc_key* key, mp_int* s)
+{
+    int err;
+    mp_int* d = ecc_get_k(key);
+
+    if (!ecc_schnorr_in_range(d, order)) {
+        err = ECC_PRIV_KEY_E;
+    }
+    else {
+        err = wc_local_ecc_mul_add_order_ct(k, e, d, order, rng, key->heap, s);
+    }
+    ecc_put_k(key);
+
+    return err;
+}
+
+/* Check the key has a private key and a valid curve.
+ *
+ * @param [in] key  ECC key.
+ * @return  1 when the key can be used to sign and 0 otherwise.
+ */
+static int ecc_schnorr_can_sign(const ecc_key* key)
+{
+    return ((key->type == ECC_PRIVATEKEY) ||
+            (key->type == ECC_PRIVATEKEY_ONLY)) &&
+        (wc_ecc_is_valid_idx(key->idx) != 0) && (key->dp != NULL);
+}
+
+/* Generate a nonce and its point on the curve of the key, in software.
+ *
+ * @param [in]      key    ECC key to sign with.
+ * @param [in]      curve  Curve parameters.
+ * @param [in]      rng    Random number generator.
+ * @param [in, out] nonce  Initialized key to hold the nonce and its point.
+ * @return  MP_OKAY on success.
+ */
+static int ecc_schnorr_make_nonce(ecc_key* key, ecc_curve_spec* curve,
+    WC_RNG* rng, ecc_key* nonce)
+{
+    int err;
+
+#ifdef WOLFSSL_CUSTOM_CURVES
+    if (key->idx == ECC_CUSTOM_IDX) {
+        err = wc_ecc_set_custom_curve(nonce, key->dp);
+    }
+    else
+#endif
+    {
+        err = wc_ecc_set_curve(nonce, key->dp->size, key->dp->id);
+    }
+    if (err == MP_OKAY) {
+        err = wc_ecc_gen_k(rng, mp_unsigned_bin_size(curve->order),
+            ecc_get_k_raw(nonce), curve->order);
+    }
+    if (err == MP_OKAY) {
+        err = ecc_blind_k_rng(nonce, rng);
+    }
+    if (err == MP_OKAY) {
+        err = ecc_make_pub_sw(nonce, curve, &nonce->pubkey, rng);
+    }
+
+    return err;
+}
+
+/* Sign a digest with EC Schnorr as specified in TPM 2.0 Part 1.
+ *
+ *   r = hash(x ordinate of [k]G || digest), cut to the length of the order
+ *   s = k + r * d mod n
+ *
+ * @param [in]  digest    Message digest.
+ * @param [in]  digestSz  Length of the message digest in bytes.
+ * @param [in]  hashType  Hash algorithm used to compute r.
+ * @param [in]  rng       Random number generator.
+ * @param [in]  key       ECC key with a private key.
+ * @param [out] r         Challenge. Not reduced by the order.
+ * @param [out] s         Proof.
+ * @return  MP_OKAY on success.
+ * @return  ECC_BAD_ARG_E when a pointer is NULL or the key is not valid.
+ * @return  BAD_LENGTH_E when the length of the digest is not valid.
+ * @return  ECC_PRIV_KEY_E when the private key is out of range or is held by a
+ *          device.
+ * @return  MEMORY_E when dynamic memory allocation fails.
+ */
+int wc_ecc_schnorr_sign_ex(const byte* digest, word32 digestSz,
+    enum wc_HashType hashType, WC_RNG* rng, ecc_key* key, mp_int* r, mp_int* s)
+{
+    int err;
+    int freeErr;
+    int tries = 0;
+    int done = 0;
+    WC_DECLARE_VAR(nonce, ecc_key, 1, 0);
+    DECL_MP_INT_SIZE_DYN(e, MAX_ECC_BITS_USE, MAX_ECC_BITS_USE);
+    DECLARE_CURVE_SPECS(ECC_CURVE_FIELD_COUNT);
+
+    if ((digest == NULL) || (rng == NULL) || (key == NULL) || (r == NULL) ||
+            (s == NULL) || (r == s)) {
+        return ECC_BAD_ARG_E;
+    }
+    if ((digestSz == 0) || (digestSz > WC_MAX_DIGEST_SIZE)) {
+        return BAD_LENGTH_E;
+    }
+    if (!ecc_schnorr_can_sign(key)) {
+        return ECC_BAD_ARG_E;
+    }
+
+    WC_ALLOC_VAR_EX(nonce, ecc_key, 1, key->heap, DYNAMIC_TYPE_ECC,
+        return MEMORY_E);
+    NEW_MP_INT_SIZE(e, MAX_ECC_BITS_USE, key->heap, DYNAMIC_TYPE_ECC);
+#ifdef MP_INT_SIZE_CHECK_NULL
+    if (e == NULL) {
+        WC_FREE_VAR_EX(nonce, key->heap, DYNAMIC_TYPE_ECC);
+        return MEMORY_E;
+    }
+#endif
+
+    err = INIT_MP_INT_SIZE(e, MAX_ECC_BITS_USE);
+    if (err == MP_OKAY) {
+        ALLOC_CURVE_SPECS(ECC_CURVE_FIELD_COUNT, err);
+        if (err == MP_OKAY) {
+            err = wc_ecc_curve_load(key->dp, &curve, ECC_CURVE_FIELD_ALL);
+        }
+
+        while ((err == MP_OKAY) && !done) {
+            if (++tries > 64) {
+                err = RNG_FAILURE_E;
+                break;
+            }
+
+            err = wc_ecc_init_ex(nonce, key->heap, INVALID_DEVID);
+            if (err != MP_OKAY) {
+                break;
+            }
+            err = ecc_schnorr_make_nonce(key, curve, rng, nonce);
+            if (err == MP_OKAY) {
+                err = ecc_schnorr_challenge(hashType, nonce->pubkey.x,
+                    key->dp->size, digest, digestSz,
+                    (word32)mp_unsigned_bin_size(curve->order), r, key->heap);
+            }
+            if (err == MP_OKAY) {
+                err = mp_mod(r, curve->order, e);
+            }
+            if ((err == MP_OKAY) && !mp_iszero((MP_INT_SIZE*)e)) {
+                err = ecc_schnorr_calc_s(ecc_get_k(nonce), e, curve->order,
+                    rng, key, s);
+                done = !mp_iszero((MP_INT_SIZE*)s);
+            }
+            /* The nonce reveals the private key: a failed wipe wins. */
+            freeErr = wc_ecc_free(nonce);
+            if (freeErr != 0) {
+                err = freeErr;
+            }
+        }
+
+        mp_clear(e);
+        wc_ecc_curve_free(curve);
+        FREE_CURVE_SPECS();
+    }
+
+    FREE_MP_INT_SIZE(e, key->heap, DYNAMIC_TYPE_ECC);
+    WC_FREE_VAR_EX(nonce, key->heap, DYNAMIC_TYPE_ECC);
+    return err;
+}
+
+/* Sign a digest with EC Schnorr as specified in TPM 2.0 Part 1.
+ *
+ * r and s are written big-endian and padded to the length of the order.
+ *
+ * @param [in]      digest    Message digest.
+ * @param [in]      digestSz  Length of the message digest in bytes.
+ * @param [in]      hashType  Hash algorithm used to compute r.
+ * @param [in]      rng       Random number generator.
+ * @param [in]      key       ECC key with a private key.
+ * @param [out]     r         Challenge.
+ * @param [in, out] rSz       On in, size of r. On out, length of r.
+ * @param [out]     s         Proof.
+ * @param [in, out] sSz       On in, size of s. On out, length of s.
+ * @return  MP_OKAY on success.
+ * @return  BUFFER_E when r or s is too small. rSz and sSz are set to the length
+ *          required.
+ * @return  Other errors as for wc_ecc_schnorr_sign_ex().
+ */
+int wc_ecc_schnorr_sign(const byte* digest, word32 digestSz,
+    enum wc_HashType hashType, WC_RNG* rng, ecc_key* key, byte* r, word32* rSz,
+    byte* s, word32* sSz)
+{
+    int err;
+    word32 len = 0;
+    DECL_MP_INT_SIZE_DYN(rm, MAX_ECC_BITS_USE, MAX_ECC_BITS_USE);
+    DECL_MP_INT_SIZE_DYN(sm, MAX_ECC_BITS_USE, MAX_ECC_BITS_USE);
+
+    if ((key == NULL) || (r == NULL) || (rSz == NULL) || (s == NULL) ||
+            (sSz == NULL)) {
+        return ECC_BAD_ARG_E;
+    }
+    err = ecc_schnorr_order_len(key, &len);
+    if (err != MP_OKAY) {
+        return err;
+    }
+    if ((*rSz < len) || (*sSz < len)) {
+        *rSz = len;
+        *sSz = len;
+        return BUFFER_E;
+    }
+
+    NEW_MP_INT_SIZE(rm, MAX_ECC_BITS_USE, key->heap, DYNAMIC_TYPE_ECC);
+    NEW_MP_INT_SIZE(sm, MAX_ECC_BITS_USE, key->heap, DYNAMIC_TYPE_ECC);
+#ifdef MP_INT_SIZE_CHECK_NULL
+    if ((rm == NULL) || (sm == NULL)) {
+        err = MEMORY_E;
+    }
+#endif
+    if (err == MP_OKAY) {
+        err = INIT_MP_INT_SIZE(rm, MAX_ECC_BITS_USE);
+    }
+    if (err == MP_OKAY) {
+        err = INIT_MP_INT_SIZE(sm, MAX_ECC_BITS_USE);
+    }
+    if (err == MP_OKAY) {
+        err = wc_ecc_schnorr_sign_ex(digest, digestSz, hashType, rng, key, rm,
+            sm);
+        if (err == MP_OKAY) {
+            err = ecc_schnorr_export(rm, len, r, rSz);
+        }
+        if (err == MP_OKAY) {
+            err = ecc_schnorr_export(sm, len, s, sSz);
+        }
+        mp_clear(sm);
+        mp_clear(rm);
+    }
+
+    FREE_MP_INT_SIZE(sm, key->heap, DYNAMIC_TYPE_ECC);
+    FREE_MP_INT_SIZE(rm, key->heap, DYNAMIC_TYPE_ECC);
+    return err;
+}
+
+/* Compute the second half of a split signature: s = commit + challenge * d
+ * mod n. Used by ECDAA, where the point of the commit value is published before
+ * the challenge is known.
+ *
+ * A commit value must be used for one challenge only. Two results with the same
+ * commit value and different challenges reveal the private key. The caller must
+ * ensure this.
+ *
+ * @param [in]  commit     Commit value, 1..n-1 - secret.
+ * @param [in]  challenge  Challenge. Reduced by the order.
+ * @param [in]  rng        Random number generator.
+ * @param [in]  key        ECC key with a private key.
+ * @param [out] s          Result. Must not be the same as commit or challenge.
+ * @return  MP_OKAY on success.
+ * @return  ECC_BAD_ARG_E when a pointer is NULL or the key is not valid.
+ * @return  ECC_OUT_OF_RANGE_E when the commit value is out of range.
+ * @return  ECC_PRIV_KEY_E when the private key is out of range or is held by a
+ *          device.
+ * @return  MP_ZERO_E when the result is zero. The commit value must not be used
+ *          again.
+ * @return  MEMORY_E when dynamic memory allocation fails.
+ */
+int wc_ecc_schnorr_split_sign_ex(mp_int* commit, mp_int* challenge, WC_RNG* rng,
+    ecc_key* key, mp_int* s)
+{
+    int err;
+    DECL_MP_INT_SIZE_DYN(e, MAX_ECC_BITS_USE, MAX_ECC_BITS_USE);
+    DECLARE_CURVE_SPECS(1);
+
+    if ((commit == NULL) || (challenge == NULL) || (rng == NULL) ||
+            (key == NULL) || (s == NULL) || (s == commit) ||
+            (s == challenge)) {
+        return ECC_BAD_ARG_E;
+    }
+    if (!ecc_schnorr_can_sign(key)) {
+        return ECC_BAD_ARG_E;
+    }
+
+    NEW_MP_INT_SIZE(e, MAX_ECC_BITS_USE, key->heap, DYNAMIC_TYPE_ECC);
+#ifdef MP_INT_SIZE_CHECK_NULL
+    if (e == NULL) {
+        return MEMORY_E;
+    }
+#endif
+
+    err = INIT_MP_INT_SIZE(e, MAX_ECC_BITS_USE);
+    if (err == MP_OKAY) {
+        ALLOC_CURVE_SPECS(1, err);
+        if (err == MP_OKAY) {
+            err = wc_ecc_curve_load(key->dp, &curve, ECC_CURVE_FIELD_ORDER);
+        }
+        if ((err == MP_OKAY) && (mp_isneg((MP_INT_SIZE*)challenge) ||
+                !ecc_schnorr_in_range(commit, curve->order))) {
+            err = ECC_OUT_OF_RANGE_E;
+        }
+        if (err == MP_OKAY) {
+            err = mp_mod(challenge, curve->order, e);
+        }
+        if (err == MP_OKAY) {
+            err = ecc_schnorr_calc_s(commit, e, curve->order, rng, key, s);
+        }
+        if ((err == MP_OKAY) && mp_iszero((MP_INT_SIZE*)s)) {
+            err = MP_ZERO_E;
+        }
+
+        mp_clear(e);
+        wc_ecc_curve_free(curve);
+        FREE_CURVE_SPECS();
+    }
+
+    FREE_MP_INT_SIZE(e, key->heap, DYNAMIC_TYPE_ECC);
+    return err;
+}
+
+/* Compute the second half of a split signature: s = commit + challenge * d
+ * mod n.
+ *
+ * A commit value must be used for one challenge only. Two results with the same
+ * commit value and different challenges reveal the private key. The caller must
+ * ensure this.
+ *
+ * @param [in]      commit       Commit value, 1..n-1, big-endian - secret.
+ * @param [in]      commitSz     Length of the commit value in bytes.
+ * @param [in]      challenge    Challenge, big-endian. Reduced by the order.
+ * @param [in]      challengeSz  Length of the challenge in bytes.
+ * @param [in]      rng          Random number generator.
+ * @param [in]      key          ECC key with a private key.
+ * @param [out]     s            Result, padded to the length of the order.
+ * @param [in, out] sSz          On in, size of s. On out, length of s.
+ * @return  MP_OKAY on success.
+ * @return  BAD_LENGTH_E when the commit value is longer than the order or the
+ *          challenge is longer than both a digest and the order.
+ * @return  BUFFER_E when s is too small. sSz is set to the length required.
+ * @return  Other errors as for wc_ecc_schnorr_split_sign_ex().
+ */
+int wc_ecc_schnorr_split_sign(const byte* commit, word32 commitSz,
+    const byte* challenge, word32 challengeSz, WC_RNG* rng, ecc_key* key,
+    byte* s, word32* sSz)
+{
+    int err;
+    word32 len = 0;
+    DECL_MP_INT_SIZE_DYN(c, MAX_ECC_BITS_USE, MAX_ECC_BITS_USE);
+    DECL_MP_INT_SIZE_DYN(e, MAX_ECC_BITS_USE, MAX_ECC_BITS_USE);
+    DECL_MP_INT_SIZE_DYN(sm, MAX_ECC_BITS_USE, MAX_ECC_BITS_USE);
+
+    if ((commit == NULL) || (challenge == NULL) || (key == NULL) ||
+            (s == NULL) || (sSz == NULL)) {
+        return ECC_BAD_ARG_E;
+    }
+    err = ecc_schnorr_order_len(key, &len);
+    if (err != MP_OKAY) {
+        return err;
+    }
+    if ((commitSz > len) ||
+            ((challengeSz > len) && (challengeSz > WC_MAX_DIGEST_SIZE))) {
+        return BAD_LENGTH_E;
+    }
+    if (*sSz < len) {
+        *sSz = len;
+        return BUFFER_E;
+    }
+    NEW_MP_INT_SIZE(c, MAX_ECC_BITS_USE, key->heap, DYNAMIC_TYPE_ECC);
+    NEW_MP_INT_SIZE(e, MAX_ECC_BITS_USE, key->heap, DYNAMIC_TYPE_ECC);
+    NEW_MP_INT_SIZE(sm, MAX_ECC_BITS_USE, key->heap, DYNAMIC_TYPE_ECC);
+#ifdef MP_INT_SIZE_CHECK_NULL
+    if ((c == NULL) || (e == NULL) || (sm == NULL)) {
+        err = MEMORY_E;
+    }
+#endif
+    if (err == MP_OKAY) {
+        err = INIT_MP_INT_SIZE(c, MAX_ECC_BITS_USE);
+    }
+    if (err == MP_OKAY) {
+        err = INIT_MP_INT_SIZE(e, MAX_ECC_BITS_USE);
+    }
+    if (err == MP_OKAY) {
+        err = INIT_MP_INT_SIZE(sm, MAX_ECC_BITS_USE);
+    }
+    if (err == MP_OKAY) {
+    #ifdef WOLFSSL_CHECK_MEM_ZERO
+        mp_memzero_add("wc_ecc_schnorr_split_sign c", c);
+    #endif
+        err = mp_read_unsigned_bin(c, commit, commitSz);
+        if (err == MP_OKAY) {
+            err = mp_read_unsigned_bin(e, challenge, challengeSz);
+        }
+        if (err == MP_OKAY) {
+            err = wc_ecc_schnorr_split_sign_ex(c, e, rng, key, sm);
+        }
+        if (err == MP_OKAY) {
+            err = ecc_schnorr_export(sm, len, s, sSz);
+        }
+        mp_clear(sm);
+        mp_clear(e);
+        mp_forcezero(c);
+    }
+
+    FREE_MP_INT_SIZE(sm, key->heap, DYNAMIC_TYPE_ECC);
+    FREE_MP_INT_SIZE(e, key->heap, DYNAMIC_TYPE_ECC);
+    FREE_MP_INT_SIZE(c, key->heap, DYNAMIC_TYPE_ECC);
+#if !defined(WOLFSSL_SMALL_STACK) && defined(WOLFSSL_CHECK_MEM_ZERO)
+    mp_memzero_check(c);
+#endif
+    return err;
+}
+#endif /* HAVE_ECC_SIGN */
+
+#ifdef HAVE_ECC_VERIFY
+
+/* Verify an EC Schnorr signature as specified in TPM 2.0 Part 1.
+ *
+ *   E = [s]G - [r]Q
+ *   valid when r == hash(x ordinate of E || digest), cut to the length of the
+ *   order
+ *
+ * @param [in]  r         Challenge.
+ * @param [in]  s         Proof.
+ * @param [in]  digest    Message digest.
+ * @param [in]  digestSz  Length of the message digest in bytes.
+ * @param [in]  hashType  Hash algorithm used to compute r.
+ * @param [out] res       1 when the signature is valid and 0 otherwise.
+ * @param [in]  key       ECC key with a public key.
+ * @return  MP_OKAY on success. Check res for whether the signature is valid.
+ * @return  ECC_BAD_ARG_E when a pointer is NULL or the key is not valid.
+ * @return  BAD_LENGTH_E when the length of the digest is not valid.
+ * @return  MEMORY_E when dynamic memory allocation fails.
+ */
+int wc_ecc_schnorr_verify_ex(mp_int* r, mp_int* s, const byte* digest,
+    word32 digestSz, enum wc_HashType hashType, int* res, ecc_key* key)
+{
+    int err;
+    int valid = 1;
+    ecc_point* mG = NULL;
+    ecc_point* mQ = NULL;
+#ifdef WOLFSSL_NO_MALLOC
+    ecc_point lcl_mG;
+    ecc_point lcl_mQ;
+#endif
+    DECL_MP_INT_SIZE_DYN(e, MAX_ECC_BITS_USE, MAX_ECC_BITS_USE);
+    DECLARE_CURVE_SPECS(ECC_CURVE_FIELD_COUNT);
+
+    if (res == NULL) {
+        return ECC_BAD_ARG_E;
+    }
+    *res = 0;
+    if ((r == NULL) || (s == NULL) || (digest == NULL) || (key == NULL)) {
+        return ECC_BAD_ARG_E;
+    }
+    if ((digestSz == 0) || (digestSz > WC_MAX_DIGEST_SIZE)) {
+        return BAD_LENGTH_E;
+    }
+    if ((wc_ecc_is_valid_idx(key->idx) == 0) || (key->dp == NULL)) {
+        return ECC_BAD_ARG_E;
+    }
+
+    NEW_MP_INT_SIZE(e, MAX_ECC_BITS_USE, key->heap, DYNAMIC_TYPE_ECC);
+#ifdef MP_INT_SIZE_CHECK_NULL
+    if (e == NULL) {
+        return MEMORY_E;
+    }
+#endif
+    err = INIT_MP_INT_SIZE(e, MAX_ECC_BITS_USE);
+    if (err != MP_OKAY) {
+        FREE_MP_INT_SIZE(e, key->heap, DYNAMIC_TYPE_ECC);
+        return err;
+    }
+
+    ALLOC_CURVE_SPECS(ECC_CURVE_FIELD_COUNT, err);
+    if (err == MP_OKAY) {
+        err = wc_ecc_curve_load(key->dp, &curve, ECC_CURVE_FIELD_ALL);
+    }
+    if ((err == MP_OKAY) && (key->type == ECC_PRIVATEKEY_ONLY)) {
+        err = ecc_make_pub_ex(key, curve, NULL, NULL);
+    }
+    /* A key at infinity cancels r out of E - any s could be made valid. */
+    if ((err == MP_OKAY) && (wc_ecc_point_is_at_infinity(&key->pubkey) != 0)) {
+        err = ECC_BAD_ARG_E;
+    }
+
+    if ((err == MP_OKAY) && (mp_iszero((MP_INT_SIZE*)s) ||
+            mp_isneg((MP_INT_SIZE*)s) || mp_isneg((MP_INT_SIZE*)r) ||
+            (mp_cmp(s, curve->order) != MP_LT))) {
+        valid = 0;
+    }
+    /* e = n - (r mod n) */
+    if ((err == MP_OKAY) && valid) {
+        err = mp_mod(r, curve->order, e);
+        if ((err == MP_OKAY) && mp_iszero((MP_INT_SIZE*)e)) {
+            valid = 0;
+        }
+    }
+    if ((err == MP_OKAY) && valid) {
+        err = mp_sub(curve->order, e, e);
+    }
+
+    if ((err == MP_OKAY) && valid) {
+    #ifdef WOLFSSL_NO_MALLOC
+        mG = &lcl_mG;
+    #endif
+        err = wc_ecc_new_point_ex(&mG, key->heap);
+        if (err == MP_OKAY) {
+        #ifdef WOLFSSL_NO_MALLOC
+            mQ = &lcl_mQ;
+        #endif
+            err = wc_ecc_new_point_ex(&mQ, key->heap);
+        }
+        if (err == MP_OKAY) {
+            err = mp_copy(curve->Gx, mG->x);
+        }
+        if (err == MP_OKAY) {
+            err = mp_copy(curve->Gy, mG->y);
+        }
+        if (err == MP_OKAY) {
+            err = mp_set(mG->z, 1);
+        }
+        if (err == MP_OKAY) {
+            err = wc_ecc_copy_point(&key->pubkey, mQ);
+        }
+        /* E = [s]G + [n - r]Q */
+        if (err == MP_OKAY) {
+            err = ecc_mul2add(mG, s, mQ, e, mG, curve->Af, curve->prime,
+                key->heap);
+        }
+        if (err == MP_OKAY) {
+            if (wc_ecc_point_is_at_infinity(mG) != 0) {
+                valid = 0;
+            }
+            else {
+                err = ecc_schnorr_challenge(hashType, mG->x, key->dp->size,
+                    digest, digestSz,
+                    (word32)mp_unsigned_bin_size(curve->order), e, key->heap);
+            }
+        }
+        if ((err == MP_OKAY) && valid && (mp_cmp(e, r) == MP_EQ)) {
+            *res = 1;
+        }
+
+        wc_ecc_del_point_ex(mQ, key->heap);
+        wc_ecc_del_point_ex(mG, key->heap);
+    }
+
+    mp_clear(e);
+    wc_ecc_curve_free(curve);
+    FREE_CURVE_SPECS();
+    FREE_MP_INT_SIZE(e, key->heap, DYNAMIC_TYPE_ECC);
+    return err;
+}
+
+/* Verify an EC Schnorr signature as specified in TPM 2.0 Part 1.
+ *
+ * @param [in]  r         Challenge, big-endian.
+ * @param [in]  rSz       Length of r in bytes.
+ * @param [in]  s         Proof, big-endian.
+ * @param [in]  sSz       Length of s in bytes.
+ * @param [in]  digest    Message digest.
+ * @param [in]  digestSz  Length of the message digest in bytes.
+ * @param [in]  hashType  Hash algorithm used to compute r.
+ * @param [out] res       1 when the signature is valid and 0 otherwise.
+ * @param [in]  key       ECC key with a public key.
+ * @return  MP_OKAY on success. Check res for whether the signature is valid.
+ * @return  BAD_LENGTH_E when r or s is longer than the order.
+ * @return  Other errors as for wc_ecc_schnorr_verify_ex().
+ */
+int wc_ecc_schnorr_verify(const byte* r, word32 rSz, const byte* s, word32 sSz,
+    const byte* digest, word32 digestSz, enum wc_HashType hashType, int* res,
+    ecc_key* key)
+{
+    int err;
+    word32 len = 0;
+    DECL_MP_INT_SIZE_DYN(rm, MAX_ECC_BITS_USE, MAX_ECC_BITS_USE);
+    DECL_MP_INT_SIZE_DYN(sm, MAX_ECC_BITS_USE, MAX_ECC_BITS_USE);
+
+    if (res == NULL) {
+        return ECC_BAD_ARG_E;
+    }
+    *res = 0;
+    if ((r == NULL) || (s == NULL) || (key == NULL)) {
+        return ECC_BAD_ARG_E;
+    }
+    err = ecc_schnorr_order_len(key, &len);
+    if (err != MP_OKAY) {
+        return err;
+    }
+    if ((rSz > len) || (sSz > len)) {
+        return BAD_LENGTH_E;
+    }
+
+    NEW_MP_INT_SIZE(rm, MAX_ECC_BITS_USE, key->heap, DYNAMIC_TYPE_ECC);
+    NEW_MP_INT_SIZE(sm, MAX_ECC_BITS_USE, key->heap, DYNAMIC_TYPE_ECC);
+#ifdef MP_INT_SIZE_CHECK_NULL
+    if ((rm == NULL) || (sm == NULL)) {
+        err = MEMORY_E;
+    }
+#endif
+    if (err == MP_OKAY) {
+        err = INIT_MP_INT_SIZE(rm, MAX_ECC_BITS_USE);
+    }
+    if (err == MP_OKAY) {
+        err = INIT_MP_INT_SIZE(sm, MAX_ECC_BITS_USE);
+    }
+    if (err == MP_OKAY) {
+        err = mp_read_unsigned_bin(rm, r, rSz);
+        if (err == MP_OKAY) {
+            err = mp_read_unsigned_bin(sm, s, sSz);
+        }
+        if (err == MP_OKAY) {
+            err = wc_ecc_schnorr_verify_ex(rm, sm, digest, digestSz, hashType,
+                res, key);
+        }
+        mp_clear(sm);
+        mp_clear(rm);
+    }
+
+    FREE_MP_INT_SIZE(sm, key->heap, DYNAMIC_TYPE_ECC);
+    FREE_MP_INT_SIZE(rm, key->heap, DYNAMIC_TYPE_ECC);
+    return err;
+}
+#endif /* HAVE_ECC_VERIFY */
+#endif /* HAVE_ECC_SCHNORR */
 
 #ifdef HAVE_ECC_KEY_IMPORT
 /* import point from der

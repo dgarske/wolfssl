@@ -6150,6 +6150,31 @@ blinding by defining WC_BLINDING_NO_RNG_ACKNOWLEDGE_WEAKNESS."
 #if defined(HAVE_ECC_ENCRYPT) && !defined(HAVE_HKDF)
     #error "ECC encrypt (HAVE_ECC_ENCRYPT) requires HKDF (HAVE_HKDF)"
 #endif
+#ifdef HAVE_ECC_SCHNORR
+    #ifndef HAVE_ECC
+        #error "EC Schnorr (HAVE_ECC_SCHNORR) requires ECC (HAVE_ECC)"
+    #endif
+    #ifdef HAVE_FIPS
+        #error "EC Schnorr (HAVE_ECC_SCHNORR) is not available with FIPS"
+    #endif
+    #ifdef HAVE_SELFTEST
+        #error "EC Schnorr (HAVE_ECC_SCHNORR) is not available with selftest"
+    #endif
+    #ifdef WOLFSSL_SP_MATH
+        #error "EC Schnorr (HAVE_ECC_SCHNORR) is incompatible with " \
+               "WOLFSSL_SP_MATH"
+    #endif
+    #ifdef WOLF_CRYPTO_CB_ONLY_ECC
+        #error "EC Schnorr (HAVE_ECC_SCHNORR) is incompatible with " \
+               "WOLF_CRYPTO_CB_ONLY_ECC"
+    #endif
+    #ifdef NO_HASH_WRAPPER
+        #error "EC Schnorr (HAVE_ECC_SCHNORR) requires the hash wrapper"
+    #endif
+    #if !defined(ECC_SHAMIR) && !defined(NO_ECC_VERIFY)
+        #error "EC Schnorr (HAVE_ECC_SCHNORR) verify requires ECC_SHAMIR"
+    #endif
+#endif
 #if defined(WOLFCRYPT_HAVE_ECCSI) && !defined(HAVE_ECC)
     #error "ECCSI (WOLFCRYPT_HAVE_ECCSI) requires ECC (HAVE_ECC)"
 #endif
@@ -6589,6 +6614,10 @@ blinding by defining WC_BLINDING_NO_RNG_ACKNOWLEDGE_WEAKNESS."
     #endif
     #ifdef WOLFCRYPT_HAVE_SAKKE
         #error "WOLFSSL_NO_ECC_SW is incompatible with WOLFCRYPT_HAVE_SAKKE"
+    #endif
+    /* EC Schnorr has no hardware path either. */
+    #ifdef HAVE_ECC_SCHNORR
+        #error "WOLFSSL_NO_ECC_SW is incompatible with HAVE_ECC_SCHNORR"
     #endif
     /* Nothing is left to export. */
     #ifdef WOLFSSL_PUBLIC_ECC_ADD_DBL

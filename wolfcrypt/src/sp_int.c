@@ -6102,7 +6102,8 @@ int sp_cmp(const sp_int* a, const sp_int* b)
 #endif
 
 #if defined(HAVE_ECC) && ((!defined(WC_NO_RNG) && \
-    defined(WOLFSSL_ECC_GEN_REJECT_SAMPLING)) || defined(ECC_TIMING_RESISTANT))
+    defined(WOLFSSL_ECC_GEN_REJECT_SAMPLING)) || \
+    defined(ECC_TIMING_RESISTANT) || defined(HAVE_ECC_SCHNORR))
 /* Compare two multi-precision numbers in constant time.
  *
  * Assumes a and b are not NULL.

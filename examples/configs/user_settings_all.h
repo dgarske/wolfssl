@@ -178,6 +178,7 @@ extern "C" {
 #define HAVE_COMP_KEY /* Compressed key support */
 #define FP_ECC /* Fixed point caching - speed repeated operations against same key */
 #define HAVE_ECC_ENCRYPT
+#define HAVE_ECC_SCHNORR
 #define WOLFCRYPT_HAVE_ECCSI
 #define WOLFCRYPT_HAVE_SAKKE
 #define WOLFSSL_ECDSA_DETERMINISTIC_K_VARIANT

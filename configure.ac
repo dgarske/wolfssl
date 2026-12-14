@@ -12809,6 +12809,63 @@ then
         AM_CFLAGS="$AM_CFLAGS -DWC_TEST_NO_CRYPTOCB_SW_TEST"
 fi
 
+# EC Schnorr signatures in TPM 2.0 format
+# Also enabled by wolfTPM and all-crypto when the build supports it. Asking for
+# it in a build that doesn't support it is an error.
+AC_ARG_ENABLE([eccschnorr],
+    [AS_HELP_STRING([--enable-eccschnorr],[Enable EC Schnorr signatures in TPM 2.0 format (default: disabled, enabled with wolftpm)])],
+    [ ENABLED_ECC_SCHNORR=$enableval ],
+    [ ENABLED_ECC_SCHNORR=no
+      if test "x$ENABLED_WOLFTPM" = "xyes" || test "$ENABLED_ALL_NONFIPS_CRYPTO" = "yes"
+      then
+          ENABLED_ECC_SCHNORR=implied
+      fi ]
+    )
+
+if test "$ENABLED_ECC_SCHNORR" != "no"
+then
+    ECC_SCHNORR_CONFLICT=""
+    if test "$ENABLED_ECC" = "no"
+    then
+        ECC_SCHNORR_CONFLICT="requires ECC"
+    elif test "$ENABLED_ECC_SHAMIR" != "yes" || test "$ENABLED_LOWRESOURCE" != "no"
+    then
+        ECC_SCHNORR_CONFLICT="requires eccshamir without lowresource"
+    elif test "$ENABLED_FIPS" != "no" || test "$ENABLED_SELFTEST" != "no"
+    then
+        ECC_SCHNORR_CONFLICT="is not available with FIPS or selftest"
+    elif test "$ENABLED_SP_MATH" = "yes"
+    then
+        ECC_SCHNORR_CONFLICT="is not available with sp-math"
+    elif test "$ENABLED_CRYPTOCB_ONLY" = "yes"
+    then
+        ECC_SCHNORR_CONFLICT="is not available with cryptocb=only"
+    else
+        case "$AM_CFLAGS $CPPFLAGS $CFLAGS " in
+            *-DWOLFSSL_NO_ECC_SW@<:@\ =@:>@* | *-DWOLF_CRYPTO_CB_ONLY_ECC@<:@\ =@:>@* | \
+            *-DWOLFSSL_ATECC508A@<:@\ =@:>@* | *-DWOLFSSL_ATECC608A@<:@\ =@:>@* | \
+            *-DWOLFSSL_MICROCHIP_TA100@<:@\ =@:>@* | *-DWOLFSSL_KCAPI_ECC@<:@\ =@:>@* | \
+            *-DWOLFSSL_SILABS_SE_ACCEL@<:@\ =@:>@* | *-DNO_ECC_MAKE_PUB@<:@\ =@:>@*)
+                ECC_SCHNORR_CONFLICT="requires software ECC"
+                ;;
+            *-DNO_HASH_WRAPPER@<:@\ =@:>@*)
+                ECC_SCHNORR_CONFLICT="requires the hash wrapper"
+                ;;
+        esac
+    fi
+
+    if test "$ECC_SCHNORR_CONFLICT" = ""
+    then
+        ENABLED_ECC_SCHNORR=yes
+        AM_CFLAGS="$AM_CFLAGS -DHAVE_ECC_SCHNORR"
+    elif test "$ENABLED_ECC_SCHNORR" = "implied"
+    then
+        ENABLED_ECC_SCHNORR=no
+    else
+        AC_MSG_ERROR([eccschnorr $ECC_SCHNORR_CONFLICT.])
+    fi
+fi
+
 # Crypto Callbacks Utils (Copy/Free/etc)
 AC_ARG_ENABLE([cryptocbutils],
     [AS_HELP_STRING([--enable-cryptocbutils@<:@=copy,free,setkey,export,keystore,...@:>@],
@@ -15687,6 +15744,7 @@ echo "   * ECC Custom Curves:          $ENABLED_ECCCUSTCURVES"
 echo "   * ECC Minimum Bits:           $ENABLED_ECCMINSZ"
 echo "   * FPECC:                      $ENABLED_FPECC"
 echo "   * ECC_ENCRYPT:                $ENABLED_ECC_ENCRYPT"
+echo "   * ECC Schnorr:                $ENABLED_ECC_SCHNORR"
 echo "   * Brainpool:                  $ENABLED_BRAINPOOL"
 echo "   * SM2:                        $ENABLED_SM2"
 echo "   * CURVE25519:                 $ENABLED_CURVE25519"

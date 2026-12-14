@@ -5601,6 +5601,535 @@ int test_wc_ecc_shared_secret_ssh(void)
     return EXPECT_RESULT();
 } /* END test_wc_ecc_shared_secret_ssh */
 
+/* EC Schnorr, P-256 with SHA-384, from a TPM 2.0 implementation. The hash is
+ * longer than the order and the X ordinate of the nonce point starts with a
+ * zero byte. */
+int test_wc_ecc_schnorr_verify(void)
+{
+    EXPECT_DECLS;
+#if defined(HAVE_ECC_SCHNORR) && defined(HAVE_ECC_VERIFY) && \
+    defined(HAVE_ECC_KEY_IMPORT) && !defined(NO_ECC_SECP) && \
+    (!defined(NO_ECC256) || defined(HAVE_ALL_CURVES)) && \
+    ECC_MIN_KEY_SZ <= 256 && defined(WOLFSSL_SHA384)
+    ecc_key key;
+    ecc_key empty;
+    int     verify = 0;
+    int     i;
+    byte    digest[WC_SHA384_DIGEST_SIZE];
+    byte    buf[KEY32];
+    static const byte qx[] = {
+        0xcf, 0x8f, 0xad, 0x59, 0x9d, 0xcf, 0x92, 0xe2, 0xc4, 0x74, 0x39, 0x7a,
+        0xaf, 0xbb, 0x1a, 0x08, 0xe0, 0xac, 0xe1, 0x64, 0x57, 0xbc, 0x94, 0x7d,
+        0x34, 0x15, 0x05, 0xa1, 0x9d, 0xce, 0xe4, 0x2e
+    };
+    static const byte qy[] = {
+        0x8b, 0x40, 0x68, 0x83, 0xd9, 0x64, 0x67, 0xd1, 0xfc, 0x6b, 0x19, 0x2b,
+        0x2f, 0xd2, 0x75, 0x2b, 0xf5, 0x15, 0x3f, 0x6d, 0xe3, 0x6b, 0x50, 0x42,
+        0x33, 0x8e, 0x18, 0xbe, 0xec, 0x54, 0x3d, 0x2d
+    };
+    static const byte r[] = {
+        0x38, 0xc1, 0x61, 0x02, 0xa2, 0xe5, 0x28, 0xa7, 0x8c, 0x31, 0x79, 0x46,
+        0x63, 0x30, 0xcb, 0xe8, 0xb1, 0x8b, 0xc3, 0xbe, 0xcb, 0x2c, 0x04, 0xa7,
+        0x1a, 0xb1, 0x20, 0xf6, 0x22, 0xe0, 0x05, 0x7f
+    };
+    static const byte s[] = {
+        0x89, 0xe7, 0x39, 0xfb, 0x0f, 0x69, 0x86, 0xbb, 0xc0, 0x21, 0x97, 0x1c,
+        0xb2, 0xe7, 0x61, 0x2b, 0x2d, 0x1f, 0x78, 0xbd, 0x42, 0x29, 0xb9, 0x8b,
+        0x9f, 0x5d, 0x23, 0x51, 0x7e, 0x53, 0xd5, 0x5c
+    };
+    static const byte order[] = {
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84,
+        0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51
+    };
+
+    XMEMSET(&key, 0, sizeof(ecc_key));
+    XMEMSET(&empty, 0, sizeof(ecc_key));
+    XMEMSET(digest, 0x5c, sizeof(digest));
+
+    ExpectIntEQ(wc_ecc_init(&key), 0);
+    ExpectIntEQ(wc_ecc_import_unsigned(&key, qx, qy, NULL, ECC_SECP256R1), 0);
+
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, s, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA384, &verify, &key), 0);
+    ExpectIntEQ(verify, 1);
+
+    /* A different hash, digest length, r, s or key is not valid. */
+#ifndef NO_SHA256
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, s, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA256, &verify, &key), 0);
+    ExpectIntEQ(verify, 0);
+#endif
+    verify = 1;
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, s, KEY32, digest,
+        sizeof(digest) - 1, WC_HASH_TYPE_SHA384, &verify, &key), 0);
+    ExpectIntEQ(verify, 0);
+    for (i = 0; i < KEY32; i++) {
+        XMEMCPY(buf, r, KEY32);
+        buf[i] ^= 0x01;
+        verify = 1;
+        ExpectIntEQ(wc_ecc_schnorr_verify(buf, KEY32, s, KEY32, digest,
+            sizeof(digest), WC_HASH_TYPE_SHA384, &verify, &key), 0);
+        ExpectIntEQ(verify, 0);
+        XMEMCPY(buf, s, KEY32);
+        buf[i] ^= 0x01;
+        verify = 1;
+        ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, buf, KEY32, digest,
+            sizeof(digest), WC_HASH_TYPE_SHA384, &verify, &key), 0);
+        ExpectIntEQ(verify, 0);
+    }
+
+    /* Out of range: s of 0, n and all ones, r of 0 and n. */
+    XMEMSET(buf, 0, sizeof(buf));
+    verify = 1;
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, buf, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA384, &verify, &key), 0);
+    ExpectIntEQ(verify, 0);
+    verify = 1;
+    ExpectIntEQ(wc_ecc_schnorr_verify(buf, KEY32, s, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA384, &verify, &key), 0);
+    ExpectIntEQ(verify, 0);
+    verify = 1;
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, order, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA384, &verify, &key), 0);
+    ExpectIntEQ(verify, 0);
+    verify = 1;
+    ExpectIntEQ(wc_ecc_schnorr_verify(order, KEY32, s, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA384, &verify, &key), 0);
+    ExpectIntEQ(verify, 0);
+    XMEMSET(buf, 0xff, sizeof(buf));
+    verify = 1;
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, buf, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA384, &verify, &key), 0);
+    ExpectIntEQ(verify, 0);
+
+    /* Bad arguments. */
+    ExpectIntEQ(wc_ecc_schnorr_verify(NULL, KEY32, s, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA384, &verify, &key),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, NULL, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA384, &verify, &key),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, s, KEY32, NULL,
+        sizeof(digest), WC_HASH_TYPE_SHA384, &verify, &key),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, s, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA384, NULL, &key),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, s, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA384, &verify, NULL),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32 + 1, s, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA384, &verify, &key),
+        WC_NO_ERR_TRACE(BAD_LENGTH_E));
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, s, KEY32 + 1, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA384, &verify, &key),
+        WC_NO_ERR_TRACE(BAD_LENGTH_E));
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, s, KEY32, digest, 0,
+        WC_HASH_TYPE_SHA384, &verify, &key), WC_NO_ERR_TRACE(BAD_LENGTH_E));
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, s, KEY32, digest,
+        WC_MAX_DIGEST_SIZE + 1, WC_HASH_TYPE_SHA384, &verify, &key),
+        WC_NO_ERR_TRACE(BAD_LENGTH_E));
+    ExpectIntLT(wc_ecc_schnorr_verify(r, KEY32, s, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_NONE, &verify, &key), 0);
+    ExpectIntEQ(verify, 0);
+
+    /* A key with a curve and no public point. */
+    ExpectIntEQ(wc_ecc_init(&empty), 0);
+    ExpectIntEQ(wc_ecc_set_curve(&empty, KEY32, ECC_SECP256R1), 0);
+    verify = 1;
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, s, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA384, &verify, &empty),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(verify, 0);
+
+    DoExpectIntEQ(wc_ecc_free(&empty), 0);
+    DoExpectIntEQ(wc_ecc_free(&key), 0);
+#endif
+    return EXPECT_RESULT();
+}
+
+/* A challenge of at least the order is valid and is not reduced in r. */
+int test_wc_ecc_schnorr_verify_large_r(void)
+{
+    EXPECT_DECLS;
+#if defined(HAVE_ECC_SCHNORR) && defined(HAVE_ECC_VERIFY) && \
+    defined(HAVE_ECC_KEY_IMPORT) && defined(HAVE_ECC_BRAINPOOL) && \
+    (!defined(NO_ECC256) || defined(HAVE_ALL_CURVES)) && \
+    ECC_MIN_KEY_SZ <= 256 && defined(WOLFSSL_SHA384)
+    ecc_key key;
+    int     verify = 0;
+    byte    digest[WC_SHA384_DIGEST_SIZE];
+#ifdef WOLFSSL_PUBLIC_MP
+    mp_int  rm;
+    mp_int  sm;
+#endif
+    static const byte qx[] = {
+        0x28, 0x3a, 0x6b, 0xff, 0xb5, 0x42, 0xed, 0x96, 0x33, 0xbd, 0x78, 0xdd,
+        0x58, 0x31, 0x56, 0x97, 0xc7, 0x37, 0x31, 0xcb, 0xde, 0x9b, 0xe0, 0x49,
+        0x55, 0x2d, 0xf5, 0x65, 0xb3, 0xb1, 0x34, 0x27
+    };
+    static const byte qy[] = {
+        0x31, 0xf4, 0x97, 0x33, 0xb3, 0x8f, 0x03, 0x84, 0xf1, 0xf7, 0x0c, 0x5e,
+        0xcb, 0xd6, 0x61, 0x76, 0x40, 0x57, 0x57, 0x39, 0xd7, 0xae, 0x6e, 0x61,
+        0xa4, 0x9e, 0x75, 0x25, 0x72, 0xbb, 0x10, 0x4d
+    };
+    static const byte r[] = {
+        0xd4, 0xdc, 0x56, 0xc0, 0xce, 0x8c, 0xd2, 0x3c, 0x19, 0xe1, 0x6e, 0x8d,
+        0xa0, 0xd3, 0x2d, 0x9f, 0x22, 0x6e, 0xe5, 0x0c, 0xfd, 0xbb, 0xbe, 0x5d,
+        0x2e, 0x69, 0x0f, 0x15, 0x2a, 0xe6, 0xf4, 0x7b
+    };
+    /* r - n */
+    static const byte rReduced[] = {
+        0x2a, 0xe0, 0xfe, 0xe5, 0x2c, 0x9e, 0x28, 0x7f, 0xdb, 0x7b, 0x63, 0xfd,
+        0x03, 0x4f, 0xa0, 0x2d, 0x96, 0x35, 0x6a, 0x69, 0x48, 0x5a, 0x17, 0x65,
+        0x9e, 0x4b, 0x00, 0x92, 0x93, 0x9e, 0x9d, 0xd4
+    };
+    static const byte s[] = {
+        0xa3, 0xe3, 0x08, 0x73, 0xb1, 0xab, 0x83, 0x9b, 0x59, 0x1f, 0x0d, 0x8b,
+        0x34, 0x20, 0x66, 0x01, 0x2d, 0x15, 0x1e, 0x09, 0x19, 0x75, 0xdc, 0x9c,
+        0xb7, 0x04, 0xea, 0xee, 0x59, 0x88, 0x62, 0xb1
+    };
+
+    XMEMSET(&key, 0, sizeof(ecc_key));
+    XMEMSET(digest, 0x5c, sizeof(digest));
+
+    ExpectIntEQ(wc_ecc_init(&key), 0);
+    ExpectIntEQ(wc_ecc_import_unsigned(&key, qx, qy, NULL,
+        ECC_BRAINPOOLP256R1), 0);
+
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, s, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA384, &verify, &key), 0);
+    ExpectIntEQ(verify, 1);
+    ExpectIntEQ(wc_ecc_schnorr_verify(rReduced, KEY32, s, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA384, &verify, &key), 0);
+    ExpectIntEQ(verify, 0);
+
+#ifdef WOLFSSL_PUBLIC_MP
+    XMEMSET(&rm, 0, sizeof(mp_int));
+    XMEMSET(&sm, 0, sizeof(mp_int));
+    ExpectIntEQ(mp_init_multi(&rm, &sm, NULL, NULL, NULL, NULL), MP_OKAY);
+    ExpectIntEQ(mp_read_unsigned_bin(&rm, r, KEY32), MP_OKAY);
+    ExpectIntEQ(mp_read_unsigned_bin(&sm, s, KEY32), MP_OKAY);
+    ExpectIntEQ(wc_ecc_schnorr_verify_ex(&rm, &sm, digest, sizeof(digest),
+        WC_HASH_TYPE_SHA384, &verify, &key), 0);
+    ExpectIntEQ(verify, 1);
+    mp_clear(&sm);
+    mp_clear(&rm);
+#endif
+
+    DoExpectIntEQ(wc_ecc_free(&key), 0);
+#endif
+    return EXPECT_RESULT();
+}
+
+int test_wc_ecc_schnorr_sign(void)
+{
+    EXPECT_DECLS;
+#if defined(HAVE_ECC_SCHNORR) && defined(HAVE_ECC_SIGN) && \
+    defined(HAVE_ECC_VERIFY) && !defined(WC_NO_RNG) && !defined(NO_SHA256) && \
+    (!defined(NO_ECC256) || defined(HAVE_ALL_CURVES)) && \
+    !defined(NO_ECC_SECP) && ECC_MIN_KEY_SZ <= 256
+    ecc_key key;
+    ecc_key pub;
+    WC_RNG  rng;
+    byte    digest[WC_SHA256_DIGEST_SIZE];
+    byte    r[KEY32 + 1];
+    byte    s[KEY32 + 1];
+    word32  rSz;
+    word32  sSz;
+    int     verify = 0;
+#ifdef WOLFSSL_PUBLIC_MP
+    mp_int  rm;
+    mp_int  sm;
+#endif
+
+    XMEMSET(&key, 0, sizeof(ecc_key));
+    XMEMSET(&pub, 0, sizeof(ecc_key));
+    XMEMSET(&rng, 0, sizeof(WC_RNG));
+    XMEMSET(digest, 0xa5, sizeof(digest));
+
+    ExpectIntEQ(wc_InitRng(&rng), 0);
+    ExpectIntEQ(wc_ecc_init(&key), 0);
+    ExpectIntEQ(wc_ecc_init(&pub), 0);
+    ExpectIntEQ(wc_ecc_make_key_ex(&rng, KEY32, &key, ECC_SECP256R1), 0);
+
+    /* Larger buffers than needed - lengths are set to the order length. */
+    rSz = (word32)sizeof(r);
+    sSz = (word32)sizeof(s);
+    ExpectIntEQ(wc_ecc_schnorr_sign(digest, sizeof(digest),
+        WC_HASH_TYPE_SHA256, &rng, &key, r, &rSz, s, &sSz), 0);
+    ExpectIntEQ(rSz, KEY32);
+    ExpectIntEQ(sSz, KEY32);
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, rSz, s, sSz, digest, sizeof(digest),
+        WC_HASH_TYPE_SHA256, &verify, &key), 0);
+    ExpectIntEQ(verify, 1);
+
+#ifdef WOLFSSL_PUBLIC_MP
+    XMEMSET(&rm, 0, sizeof(mp_int));
+    XMEMSET(&sm, 0, sizeof(mp_int));
+    ExpectIntEQ(mp_init_multi(&rm, &sm, NULL, NULL, NULL, NULL), MP_OKAY);
+    /* Each form verifies the signature of the other. */
+    ExpectIntEQ(mp_read_unsigned_bin(&rm, r, KEY32), MP_OKAY);
+    ExpectIntEQ(mp_read_unsigned_bin(&sm, s, KEY32), MP_OKAY);
+    verify = 0;
+    ExpectIntEQ(wc_ecc_schnorr_verify_ex(&rm, &sm, digest, sizeof(digest),
+        WC_HASH_TYPE_SHA256, &verify, &key), 0);
+    ExpectIntEQ(verify, 1);
+    ExpectIntEQ(wc_ecc_schnorr_sign_ex(digest, sizeof(digest),
+        WC_HASH_TYPE_SHA256, &rng, &key, &rm, &sm), 0);
+    ExpectIntEQ(mp_to_unsigned_bin_len(&rm, r, KEY32), MP_OKAY);
+    ExpectIntEQ(mp_to_unsigned_bin_len(&sm, s, KEY32), MP_OKAY);
+    verify = 0;
+    ExpectIntEQ(wc_ecc_schnorr_verify(r, KEY32, s, KEY32, digest,
+        sizeof(digest), WC_HASH_TYPE_SHA256, &verify, &key), 0);
+    ExpectIntEQ(verify, 1);
+    ExpectIntEQ(wc_ecc_schnorr_sign_ex(digest, sizeof(digest),
+        WC_HASH_TYPE_SHA256, &rng, &key, &rm, &rm),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_sign_ex(digest, sizeof(digest),
+        WC_HASH_TYPE_SHA256, &rng, &key, NULL, &sm),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_verify_ex(NULL, &sm, digest, sizeof(digest),
+        WC_HASH_TYPE_SHA256, &verify, &key), WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    mp_clear(&rm);
+    mp_clear(&sm);
+#endif
+
+    /* Buffers too small. */
+    rSz = KEY32 - 1;
+    sSz = KEY32;
+    ExpectIntEQ(wc_ecc_schnorr_sign(digest, sizeof(digest),
+        WC_HASH_TYPE_SHA256, &rng, &key, r, &rSz, s, &sSz),
+        WC_NO_ERR_TRACE(BUFFER_E));
+    ExpectIntEQ(rSz, KEY32);
+    sSz = KEY32 - 1;
+    ExpectIntEQ(wc_ecc_schnorr_sign(digest, sizeof(digest),
+        WC_HASH_TYPE_SHA256, &rng, &key, r, &rSz, s, &sSz),
+        WC_NO_ERR_TRACE(BUFFER_E));
+    ExpectIntEQ(sSz, KEY32);
+
+    /* Bad arguments. */
+    ExpectIntEQ(wc_ecc_schnorr_sign(NULL, sizeof(digest),
+        WC_HASH_TYPE_SHA256, &rng, &key, r, &rSz, s, &sSz),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_sign(digest, sizeof(digest),
+        WC_HASH_TYPE_SHA256, NULL, &key, r, &rSz, s, &sSz),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_sign(digest, sizeof(digest),
+        WC_HASH_TYPE_SHA256, &rng, NULL, r, &rSz, s, &sSz),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_sign(digest, sizeof(digest),
+        WC_HASH_TYPE_SHA256, &rng, &key, NULL, &rSz, s, &sSz),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_sign(digest, sizeof(digest),
+        WC_HASH_TYPE_SHA256, &rng, &key, r, NULL, s, &sSz),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_sign(digest, sizeof(digest),
+        WC_HASH_TYPE_SHA256, &rng, &key, r, &rSz, NULL, &sSz),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_sign(digest, sizeof(digest),
+        WC_HASH_TYPE_SHA256, &rng, &key, r, &rSz, s, NULL),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_sign(digest, 0, WC_HASH_TYPE_SHA256, &rng, &key,
+        r, &rSz, s, &sSz), WC_NO_ERR_TRACE(BAD_LENGTH_E));
+    ExpectIntLT(wc_ecc_schnorr_sign(digest, sizeof(digest), WC_HASH_TYPE_NONE,
+        &rng, &key, r, &rSz, s, &sSz), 0);
+
+#if defined(HAVE_ECC_KEY_IMPORT) && defined(HAVE_ECC_KEY_EXPORT)
+    /* Key with no private part. */
+    if (EXPECT_SUCCESS()) {
+        byte   x963[2 * KEY32 + 1];
+        word32 x963Sz = (word32)sizeof(x963);
+
+        PRIVATE_KEY_UNLOCK();
+        ExpectIntEQ(wc_ecc_export_x963(&key, x963, &x963Sz), 0);
+        PRIVATE_KEY_LOCK();
+        ExpectIntEQ(wc_ecc_import_x963(x963, x963Sz, &pub), 0);
+        ExpectIntEQ(wc_ecc_schnorr_sign(digest, sizeof(digest),
+            WC_HASH_TYPE_SHA256, &rng, &pub, r, &rSz, s, &sSz),
+            WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    }
+#endif
+
+    DoExpectIntEQ(wc_ecc_free(&pub), 0);
+    DoExpectIntEQ(wc_ecc_free(&key), 0);
+    DoExpectIntEQ(wc_FreeRng(&rng), 0);
+#endif
+    return EXPECT_RESULT();
+}
+
+int test_wc_ecc_schnorr_split_sign(void)
+{
+    EXPECT_DECLS;
+#if defined(HAVE_ECC_SCHNORR) && defined(HAVE_ECC_SIGN) && \
+    defined(HAVE_ECC_KEY_IMPORT) && !defined(WC_NO_RNG) && \
+    (!defined(NO_ECC256) || defined(HAVE_ALL_CURVES)) && \
+    !defined(NO_ECC_SECP) && ECC_MIN_KEY_SZ <= 256 && \
+    defined(WOLFSSL_SHA512)
+    ecc_key key;
+    WC_RNG  rng;
+    byte    s[KEY32];
+    byte    zero[KEY32];
+    byte    one = 1;
+    word32  sSz = (word32)sizeof(s);
+#ifdef WOLFSSL_PUBLIC_MP
+    mp_int  cm;
+    mp_int  em;
+    mp_int  sm;
+#endif
+    static const byte qx[] = {
+        0xda, 0x1d, 0x78, 0xd7, 0x58, 0x85, 0x0c, 0xa1, 0x4e, 0x0f, 0xe7, 0x4d,
+        0x5f, 0x03, 0xed, 0xe5, 0x31, 0xd4, 0xa2, 0xdd, 0x2b, 0xd2, 0x0b, 0x0b,
+        0x77, 0x54, 0x4e, 0xae, 0xa0, 0x07, 0xf0, 0x92
+    };
+    static const byte qy[] = {
+        0x31, 0xc9, 0x1d, 0xce, 0x76, 0xf2, 0x2b, 0x5b, 0xa9, 0x76, 0xf5, 0x3e,
+        0xf5, 0xf1, 0x8f, 0x5f, 0x3f, 0xb8, 0x6e, 0x15, 0x73, 0x7f, 0x20, 0xab,
+        0x04, 0x06, 0xd1, 0x15, 0x0d, 0x48, 0xf2, 0xaf
+    };
+    static const byte d[] = {
+        0x11, 0x4d, 0x7e, 0x4d, 0x5d, 0xff, 0xd1, 0xbd, 0x35, 0x8d, 0xa2, 0x34,
+        0x81, 0xdf, 0x88, 0x1d, 0x2c, 0x77, 0x6c, 0xd0, 0x93, 0xf3, 0x2f, 0x27,
+        0x8d, 0x7a, 0x87, 0xc7, 0x37, 0x6c, 0x19, 0x8f
+    };
+    static const byte commit[] = {
+        0x15, 0xb8, 0x05, 0xd0, 0x3c, 0x1e, 0xe8, 0x24, 0xd0, 0xcd, 0xff, 0xa0,
+        0x45, 0x1d, 0xfa, 0xc7, 0x53, 0x1f, 0x57, 0xae, 0xec, 0xe5, 0x37, 0xe2,
+        0x52, 0x76, 0x4c, 0xab, 0x59, 0x91, 0xc1, 0xfe
+    };
+    /* Longer than the order - is reduced. */
+    static const byte challenge[] = {
+        0x40, 0x95, 0xeb, 0x3e, 0xa7, 0xae, 0xcb, 0xb0, 0x22, 0xea, 0x7f, 0x12,
+        0x25, 0x85, 0x5f, 0x88, 0x18, 0x06, 0xa4, 0xff, 0xce, 0x87, 0x7b, 0x12,
+        0xaa, 0xd8, 0x50, 0x31, 0xfb, 0x84, 0x05, 0x7f, 0x12, 0x76, 0xf3, 0x8e,
+        0xd7, 0x42, 0x40, 0xca, 0x05, 0x0d, 0x5f, 0xca, 0x79, 0x06, 0xda, 0x32,
+        0x7f, 0x80, 0xba, 0x68, 0xb9, 0x87, 0x9c, 0x86, 0x78, 0x5c, 0xba, 0x6c,
+        0x3e, 0xa7, 0xd1, 0x8e
+    };
+    static const byte expected[] = {
+        0x4f, 0x37, 0xef, 0x51, 0x1a, 0xea, 0x1e, 0x0f, 0xc6, 0xb9, 0xe8, 0x1d,
+        0x10, 0x5c, 0xae, 0x72, 0xd8, 0x4c, 0x11, 0x39, 0x6b, 0x24, 0xe6, 0x39,
+        0x99, 0x45, 0x89, 0xb2, 0x1f, 0x67, 0x79, 0x1a
+    };
+    static const byte order[] = {
+        0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84,
+        0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51
+    };
+
+    /* order - d */
+    static const byte negD[] = {
+        0xee, 0xb2, 0x81, 0xb1, 0xa2, 0x00, 0x2e, 0x43, 0xca, 0x72, 0x5d, 0xcb,
+        0x7e, 0x20, 0x77, 0xe2, 0x90, 0x6f, 0x8d, 0xdd, 0x13, 0x24, 0x6f, 0x5d,
+        0x66, 0x3f, 0x42, 0xfb, 0xc4, 0xf7, 0x0b, 0xc2
+    };
+
+    XMEMSET(&key, 0, sizeof(ecc_key));
+    XMEMSET(&rng, 0, sizeof(WC_RNG));
+    XMEMSET(zero, 0, sizeof(zero));
+
+    ExpectIntEQ(wc_InitRng(&rng), 0);
+    ExpectIntEQ(wc_ecc_init(&key), 0);
+    ExpectIntEQ(wc_ecc_import_unsigned(&key, qx, qy, d, ECC_SECP256R1), 0);
+
+    ExpectIntEQ(wc_ecc_schnorr_split_sign(commit, KEY32, challenge,
+        sizeof(challenge), &rng, &key, s, &sSz), 0);
+    ExpectIntEQ(sSz, KEY32);
+    ExpectBufEQ(s, expected, KEY32);
+
+    /* A challenge of zero leaves the commit value. */
+    ExpectIntEQ(wc_ecc_schnorr_split_sign(commit, KEY32, zero, KEY32, &rng,
+        &key, s, &sSz), 0);
+    ExpectBufEQ(s, commit, KEY32);
+
+    /* Result of zero. */
+    ExpectIntEQ(wc_ecc_schnorr_split_sign(negD, KEY32, &one, 1, &rng, &key, s,
+        &sSz), WC_NO_ERR_TRACE(MP_ZERO_E));
+
+    /* Commit value out of range. */
+    ExpectIntEQ(wc_ecc_schnorr_split_sign(zero, KEY32, challenge,
+        sizeof(challenge), &rng, &key, s, &sSz),
+        WC_NO_ERR_TRACE(ECC_OUT_OF_RANGE_E));
+    ExpectIntEQ(wc_ecc_schnorr_split_sign(order, KEY32, challenge,
+        sizeof(challenge), &rng, &key, s, &sSz),
+        WC_NO_ERR_TRACE(ECC_OUT_OF_RANGE_E));
+
+    /* Bad arguments. */
+    ExpectIntEQ(wc_ecc_schnorr_split_sign(NULL, KEY32, challenge,
+        sizeof(challenge), &rng, &key, s, &sSz),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_split_sign(commit, KEY32, NULL,
+        sizeof(challenge), &rng, &key, s, &sSz),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_split_sign(commit, KEY32, challenge,
+        sizeof(challenge), NULL, &key, s, &sSz),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_split_sign(commit, KEY32, challenge,
+        sizeof(challenge), &rng, NULL, s, &sSz),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_split_sign(commit, KEY32, challenge,
+        sizeof(challenge), &rng, &key, NULL, &sSz),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_split_sign(commit, KEY32, challenge,
+        sizeof(challenge), &rng, &key, s, NULL),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_split_sign(commit, KEY32 + 1, challenge,
+        sizeof(challenge), &rng, &key, s, &sSz),
+        WC_NO_ERR_TRACE(BAD_LENGTH_E));
+    ExpectIntEQ(wc_ecc_schnorr_split_sign(commit, KEY32, challenge,
+        WC_MAX_DIGEST_SIZE + 1, &rng, &key, s, &sSz),
+        WC_NO_ERR_TRACE(BAD_LENGTH_E));
+    sSz = KEY32 - 1;
+    ExpectIntEQ(wc_ecc_schnorr_split_sign(commit, KEY32, challenge,
+        sizeof(challenge), &rng, &key, s, &sSz), WC_NO_ERR_TRACE(BUFFER_E));
+    ExpectIntEQ(sSz, KEY32);
+
+#ifdef WOLFSSL_PUBLIC_MP
+    XMEMSET(&cm, 0, sizeof(mp_int));
+    XMEMSET(&em, 0, sizeof(mp_int));
+    XMEMSET(&sm, 0, sizeof(mp_int));
+    ExpectIntEQ(mp_init_multi(&cm, &em, &sm, NULL, NULL, NULL), MP_OKAY);
+    ExpectIntEQ(mp_read_unsigned_bin(&cm, commit, KEY32), MP_OKAY);
+    ExpectIntEQ(mp_read_unsigned_bin(&em, challenge, sizeof(challenge)),
+        MP_OKAY);
+    ExpectIntEQ(wc_ecc_schnorr_split_sign_ex(&cm, &em, &rng, &key, &sm), 0);
+    ExpectIntEQ(mp_to_unsigned_bin_len(&sm, s, KEY32), MP_OKAY);
+    ExpectBufEQ(s, expected, KEY32);
+
+    ExpectIntEQ(wc_ecc_schnorr_split_sign_ex(NULL, &em, &rng, &key, &sm),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_split_sign_ex(&cm, NULL, &rng, &key, &sm),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_split_sign_ex(&cm, &em, NULL, &key, &sm),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_split_sign_ex(&cm, &em, &rng, NULL, &sm),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_split_sign_ex(&cm, &em, &rng, &key, NULL),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_split_sign_ex(&cm, &em, &rng, &key, &cm),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+    ExpectIntEQ(wc_ecc_schnorr_split_sign_ex(&cm, &em, &rng, &key, &em),
+        WC_NO_ERR_TRACE(ECC_BAD_ARG_E));
+
+    ExpectIntEQ(mp_read_unsigned_bin(&cm, order, KEY32), MP_OKAY);
+    ExpectIntEQ(wc_ecc_schnorr_split_sign_ex(&cm, &em, &rng, &key, &sm),
+        WC_NO_ERR_TRACE(ECC_OUT_OF_RANGE_E));
+    ExpectIntEQ(mp_read_unsigned_bin(&cm, negD, KEY32), MP_OKAY);
+    ExpectIntEQ(mp_set(&em, 1), MP_OKAY);
+    ExpectIntEQ(wc_ecc_schnorr_split_sign_ex(&cm, &em, &rng, &key, &sm),
+        WC_NO_ERR_TRACE(MP_ZERO_E));
+    mp_clear(&sm);
+    mp_clear(&em);
+    mp_forcezero(&cm);
+#endif
+
+    DoExpectIntEQ(wc_ecc_free(&key), 0);
+    DoExpectIntEQ(wc_FreeRng(&rng), 0);
+#endif
+    return EXPECT_RESULT();
+}
+
 /*
  * Testing wc_ecc_verify_hash_ex() and wc_ecc_verify_hash_ex()
  */

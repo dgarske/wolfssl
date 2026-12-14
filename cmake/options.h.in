@@ -792,6 +792,8 @@ extern "C" {
 #cmakedefine WC_AES_BITSLICED
 #undef HAVE_ECC_ENCRYPT
 #cmakedefine HAVE_ECC_ENCRYPT
+#undef HAVE_ECC_SCHNORR
+#cmakedefine HAVE_ECC_SCHNORR
 #undef WOLFSSL_ECIES_OLD
 #cmakedefine WOLFSSL_ECIES_OLD
 #undef WOLFSSL_ECIES_ISO18033

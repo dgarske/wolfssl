@@ -38,7 +38,7 @@
 #include <wolfssl/wolfcrypt/wolfmath.h>
 #include <wolfssl/wolfcrypt/random.h>
 
-#ifdef HAVE_X963_KDF
+#if defined(HAVE_X963_KDF) || defined(HAVE_ECC_SCHNORR)
     #include <wolfssl/wolfcrypt/hash.h>
 #endif
 
@@ -882,6 +882,40 @@ WOLFSSL_API
 int wc_ecc_verify_hash_ex(mp_int *r, mp_int *s, const byte* hash,
                           word32 hashlen, int* res, ecc_key* key);
 #endif /* HAVE_ECC_VERIFY */
+
+#ifdef HAVE_ECC_SCHNORR
+#ifdef HAVE_ECC_SIGN
+WOLFSSL_LOCAL
+int wc_local_ecc_mul_add_order_ct(mp_int* k, mp_int* e, mp_int* d,
+                                  mp_int* order, WC_RNG* rng, void* heap,
+                                  mp_int* s);
+WOLFSSL_API
+int wc_ecc_schnorr_sign(const byte* digest, word32 digestSz,
+                        enum wc_HashType hashType, WC_RNG* rng, ecc_key* key,
+                        byte* r, word32* rSz, byte* s, word32* sSz);
+WOLFSSL_API
+int wc_ecc_schnorr_sign_ex(const byte* digest, word32 digestSz,
+                           enum wc_HashType hashType, WC_RNG* rng,
+                           ecc_key* key, mp_int* r, mp_int* s);
+WOLFSSL_API
+int wc_ecc_schnorr_split_sign(const byte* commit, word32 commitSz,
+                              const byte* challenge, word32 challengeSz,
+                              WC_RNG* rng, ecc_key* key, byte* s, word32* sSz);
+WOLFSSL_API
+int wc_ecc_schnorr_split_sign_ex(mp_int* commit, mp_int* challenge,
+                                 WC_RNG* rng, ecc_key* key, mp_int* s);
+#endif /* HAVE_ECC_SIGN */
+#ifdef HAVE_ECC_VERIFY
+WOLFSSL_API
+int wc_ecc_schnorr_verify(const byte* r, word32 rSz, const byte* s, word32 sSz,
+                          const byte* digest, word32 digestSz,
+                          enum wc_HashType hashType, int* res, ecc_key* key);
+WOLFSSL_API
+int wc_ecc_schnorr_verify_ex(mp_int* r, mp_int* s, const byte* digest,
+                             word32 digestSz, enum wc_HashType hashType,
+                             int* res, ecc_key* key);
+#endif /* HAVE_ECC_VERIFY */
+#endif /* HAVE_ECC_SCHNORR */
 
 WOLFSSL_ABI WOLFSSL_API
 int wc_ecc_init(ecc_key* key);
