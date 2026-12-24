@@ -40136,7 +40136,13 @@ static int IsTls13CipherSuite(byte first, byte second)
                 }
 
                 if (ret == 0) {
-                    CopyDecodedName(name, cert, ASN_SUBJECT);
+                    /* Copy the entries too, as the decoded string is without
+                     * the attributes the parser doesn't know. */
+                    if (wolfSSL_X509_NAME_copy(
+                            (WOLFSSL_X509_NAME*)cert->subjectName, name) !=
+                            WOLFSSL_SUCCESS) {
+                        ret = MEMORY_ERROR;
+                    }
                     /* Keep the encoding so the name can be sent on, as
                      * TLSX_CA_Names_Parse() does for TLS 1.3. */
                     if (SetX509NameRawFromDer(name, input + *inOutIdx,

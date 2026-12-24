@@ -1618,3 +1618,514 @@ int test_i2d_X509_NAME_oom(void)
 #endif
     return EXPECT_RESULT();
 }
+
+#if defined(OPENSSL_EXTRA) && !defined(NO_CERTS)
+/* organizationIdentifier, 2.5.4.97: not an attribute the parser knows. */
+static const byte test_x509_name_oid_orgid[] = { 0x55, 0x04, 0x61 };
+
+/* Append an RDN of one attribute to the contents of a name. */
+static int test_x509_name_add_rdn(byte* der, int idx, const byte* oid,
+    int oidSz, byte tag, const char* val, int valSz)
+{
+    der[idx++] = ASN_SET | ASN_CONSTRUCTED;
+    der[idx++] = (byte)(oidSz + valSz + 6);
+    der[idx++] = ASN_SEQUENCE | ASN_CONSTRUCTED;
+    der[idx++] = (byte)(oidSz + valSz + 4);
+    der[idx++] = ASN_OBJECT_ID;
+    der[idx++] = (byte)oidSz;
+    XMEMCPY(der + idx, oid, (size_t)oidSz);
+    idx += oidSz;
+    der[idx++] = tag;
+    der[idx++] = (byte)valSz;
+    XMEMCPY(der + idx, val, (size_t)valSz);
+    return idx + valSz;
+}
+
+/* Decode CN=svc followed by an attribute, unless oid is NULL. The encoding is
+ * put in der, which must hold 128 bytes, and its length in derSz. */
+static X509_NAME* test_x509_name_with_attr(const byte* oid, int oidSz, byte tag,
+    const char* val, int valSz, byte* der, int* derSz)
+{
+    static const byte cnOid[] = { 0x55, 0x04, 0x03 };
+    unsigned char* p = der;
+    int idx = 2;
+
+    idx = test_x509_name_add_rdn(der, idx, cnOid, (int)sizeof(cnOid),
+        ASN_UTF8STRING, "svc", 3);
+    if (oid != NULL) {
+        idx = test_x509_name_add_rdn(der, idx, oid, oidSz, tag, val, valSz);
+    }
+    der[0] = ASN_SEQUENCE | ASN_CONSTRUCTED;
+    der[1] = (byte)(idx - 2);
+    *derSz = idx;
+
+    return d2i_X509_NAME(NULL, &p, idx);
+}
+#endif
+
+/* An attribute the parser doesn't know is part of the name. */
+int test_wolfSSL_X509_NAME_unknown_attr(void)
+{
+    EXPECT_DECLS;
+#if defined(OPENSSL_EXTRA) && !defined(NO_CERTS)
+    static const byte titleOid[] = { 0x55, 0x04, 0x0C };
+    static const byte descOid[] = { 0x55, 0x04, 0x0D };
+    /* Not in the arc of the attribute types and ending as title does. */
+    static const byte notTitleOid[] = { 0x55, 0x1D, 0x0C };
+    static const byte otherOid[] = { 0x55, 0x04, 0x62 };
+    static const byte shortOid[] = { 0x55, 0x04 };
+    /* Only known to the parser with WOLFSSL_CERT_NAME_ALL. */
+    static const struct {
+        byte oid[3];
+        int nid;
+    } nameAll[] = {
+        { { 0x55, 0x04, 0x29 }, NID_name },
+        { { 0x55, 0x04, 0x2A }, NID_givenName },
+        { { 0x55, 0x04, 0x2B }, NID_initials },
+        { { 0x55, 0x04, 0x2E }, NID_dnQualifier }
+    };
+    int i;
+    /* 1.3.6.1.4.1.99999.1.<8 arcs of 4294967>.1 and .2: 77 characters. */
+    byte longOid[] = {
+        0x2B, 0x06, 0x01, 0x04, 0x01, 0x86, 0x8D, 0x1F, 0x01,
+        0x82, 0x86, 0x92, 0x47, 0x82, 0x86, 0x92, 0x47,
+        0x82, 0x86, 0x92, 0x47, 0x82, 0x86, 0x92, 0x47,
+        0x82, 0x86, 0x92, 0x47, 0x82, 0x86, 0x92, 0x47,
+        0x82, 0x86, 0x92, 0x47, 0x82, 0x86, 0x92, 0x47, 0x01
+    };
+    /* 2.25.<arc of more than 32 bits>. */
+    byte uuidOid[] = { 0x69, 0x90, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01 };
+    X509_NAME* a = NULL;
+    X509_NAME* b = NULL;
+    X509_NAME* none = NULL;
+    X509_NAME* copy = NULL;
+    X509_NAME_ENTRY* entry = NULL;
+    X509_NAME_ENTRY* noObj = NULL;
+    ASN1_OBJECT* obj = NULL;
+    byte der[128];
+    byte noneDer[128];
+    char buf[160];
+    int derSz = 0;
+    int noneSz = 0;
+#ifdef WOLFSSL_CERT_GEN
+    byte out[128];
+    unsigned char* p;
+#endif
+#ifndef NO_BIO
+    BIO* bio = NULL;
+    int len;
+#endif
+
+    ExpectNotNull(none = test_x509_name_with_attr(NULL, 0, 0, NULL, 0, noneDer,
+        &noneSz));
+    ExpectNotNull(b = test_x509_name_with_attr(test_x509_name_oid_orgid, 3,
+        ASN_UTF8STRING, "BBB", 3, der, &derSz));
+    ExpectNotNull(a = test_x509_name_with_attr(test_x509_name_oid_orgid, 3,
+        ASN_UTF8STRING, "AAA", 3, der, &derSz));
+
+    /* Names differing only in the attribute are different names. */
+    ExpectIntNE(X509_NAME_cmp(a, b), 0);
+    ExpectIntNE(X509_NAME_cmp(a, none), 0);
+    ExpectIntEQ(X509_NAME_entry_count(a), 2);
+    ExpectIntEQ(X509_NAME_entry_count(none), 1);
+#ifndef NO_SHA
+    /* Values from OpenSSL. */
+    ExpectTrue(X509_NAME_hash(a) == 0x258cc2ceUL);
+    ExpectTrue(X509_NAME_hash(b) == 0xa185924dUL);
+    ExpectTrue(X509_NAME_hash(none) == 0x1f16b1b4UL);
+#endif
+
+    /* Printed with the OID as the type. */
+    ExpectNotNull(X509_NAME_oneline(a, buf, (int)sizeof(buf)));
+    ExpectStrEQ(buf, "/CN=svc/2.5.4.97=AAA");
+#ifdef XSNPRINTF
+    ExpectNotNull(wolfSSL_X509_get_name_oneline(a, buf, (int)sizeof(buf)));
+    ExpectStrEQ(buf, "CN=svc, 2.5.4.97=AAA");
+    ExpectNotNull(wolfSSL_X509_get_name_oneline(a, buf, 21));
+    ExpectNull(wolfSSL_X509_get_name_oneline(a, buf, 20));
+#endif
+#ifndef NO_BIO
+    ExpectNotNull(bio = BIO_new(BIO_s_mem()));
+    ExpectIntEQ(X509_NAME_print_ex(bio, a, 0, XN_FLAG_FN_SN), 1);
+    XMEMSET(buf, 0, sizeof(buf));
+    ExpectIntGT(len = BIO_read(bio, buf, (int)sizeof(buf) - 1), 0);
+    ExpectStrEQ(buf, "CN=svc, 2.5.4.97=AAA");
+    ExpectIntEQ(X509_NAME_print_ex(bio, a, 0, XN_FLAG_FN_LN), 1);
+    XMEMSET(buf, 0, sizeof(buf));
+    ExpectIntGT(len = BIO_read(bio, buf, (int)sizeof(buf) - 1), 0);
+    ExpectStrEQ(buf, "commonName=svc, 2.5.4.97=AAA");
+    (void)len;
+#endif
+
+    /* The entry has the OID but no NID. */
+    ExpectNotNull(entry = X509_NAME_get_entry(a, 1));
+    ExpectNotNull(obj = X509_NAME_ENTRY_get_object(entry));
+    XMEMSET(buf, 0, sizeof(buf));
+    ExpectIntEQ(OBJ_obj2txt(buf, (int)sizeof(buf), obj, 1), 8);
+    ExpectStrEQ(buf, "2.5.4.97");
+    ExpectIntEQ(OBJ_obj2nid(obj), NID_undef);
+    ExpectIntEQ(X509_NAME_get_index_by_OBJ(a, obj, -1), 1);
+    ExpectIntLT(X509_NAME_get_index_by_OBJ(a, obj, 1), 0);
+    ExpectIntLT(X509_NAME_get_index_by_OBJ(none, obj, -1), 0);
+    /* Same length but different, and different length. */
+    ExpectNotNull(copy = test_x509_name_with_attr(otherOid, 3, ASN_UTF8STRING,
+        "AAA", 3, noneDer, &noneSz));
+    ExpectIntLT(X509_NAME_get_index_by_OBJ(copy, obj, -1), 0);
+    X509_NAME_free(copy);
+    copy = NULL;
+    ExpectNotNull(copy = test_x509_name_with_attr(longOid, (int)sizeof(longOid),
+        ASN_UTF8STRING, "AAA", 3, noneDer, &noneSz));
+    ExpectIntLT(X509_NAME_get_index_by_OBJ(copy, obj, -1), 0);
+    X509_NAME_free(copy);
+    copy = NULL;
+    ExpectIntLT(X509_NAME_get_index_by_NID(a, NID_undef, -1), 0);
+    ExpectIntLT(X509_NAME_get_text_by_NID(a, NID_undef, buf, (int)sizeof(buf)),
+        0);
+    obj = NULL;
+
+    /* Copies keep it. */
+    ExpectNotNull(copy = X509_NAME_dup(a));
+    ExpectIntEQ(X509_NAME_cmp(a, copy), 0);
+    ExpectIntEQ(X509_NAME_entry_count(copy), 2);
+    ExpectNotNull(X509_NAME_ENTRY_get_object(X509_NAME_get_entry(copy, 1)));
+#ifdef WOLFSSL_CERT_GEN
+    p = out;
+    ExpectIntEQ(i2d_X509_NAME(a, &p), derSz);
+    ExpectBufEQ(out, der, derSz);
+    p = out;
+    ExpectIntEQ(i2d_X509_NAME(copy, &p), derSz);
+    ExpectBufEQ(out, der, derSz);
+#endif
+    X509_NAME_free(copy);
+    copy = NULL;
+
+    /* An entry without a NID or an OID isn't added and changes nothing. */
+    ExpectIntEQ(X509_NAME_add_entry(none, entry, -1, 0), 1);
+    ExpectIntEQ(X509_NAME_cmp(a, none), 0);
+    ExpectNotNull(noObj = X509_NAME_ENTRY_new());
+    ExpectNotNull(X509_NAME_ENTRY_create_by_NID(&noObj, NID_undef,
+        MBSTRING_UTF8, (const unsigned char*)"x", 1));
+    ExpectIntEQ(X509_NAME_add_entry(none, noObj, -1, 0), 0);
+    ExpectIntEQ(X509_NAME_add_entry_by_NID(none, NID_undef, MBSTRING_UTF8,
+        (const unsigned char*)"x", 1, -1, 0), 0);
+    ExpectIntEQ(X509_NAME_add_entry_by_NID(none, NID_commonName, MBSTRING_UTF8,
+        NULL, 0, -1, 0), 0);
+    ExpectIntEQ(X509_NAME_entry_count(none), 2);
+    ExpectIntEQ(X509_NAME_cmp(a, none), 0);
+    X509_NAME_ENTRY_free(noObj);
+    X509_NAME_free(b);
+    b = NULL;
+    X509_NAME_free(a);
+    a = NULL;
+
+    /* A value with a NUL is kept whole, as is a PrintableString. */
+    ExpectNotNull(a = test_x509_name_with_attr(test_x509_name_oid_orgid, 3,
+        ASN_UTF8STRING, "A\0B", 3, der, &derSz));
+    ExpectNotNull(b = test_x509_name_with_attr(test_x509_name_oid_orgid, 3,
+        CTC_PRINTABLE, "A\0C", 3, der, &derSz));
+    ExpectIntNE(X509_NAME_cmp(a, b), 0);
+#ifdef XSNPRINTF
+    ExpectNotNull(wolfSSL_X509_get_name_oneline(a, buf, (int)sizeof(buf)));
+    ExpectStrEQ(buf, "CN=svc, 2.5.4.97=A");
+#endif
+#ifdef WOLFSSL_CERT_GEN
+    p = out;
+    ExpectIntEQ(i2d_X509_NAME(b, &p), derSz);
+    ExpectBufEQ(out, der, derSz);
+#endif
+    X509_NAME_free(b);
+    b = NULL;
+    X509_NAME_free(a);
+    a = NULL;
+
+    /* OIDs too long for an object's short name, different at the end. */
+    ExpectNotNull(a = test_x509_name_with_attr(longOid, (int)sizeof(longOid),
+        ASN_UTF8STRING, "AAA", 3, der, &derSz));
+    longOid[sizeof(longOid) - 1] = 2;
+    ExpectNotNull(b = test_x509_name_with_attr(longOid, (int)sizeof(longOid),
+        ASN_UTF8STRING, "AAA", 3, der, &derSz));
+    ExpectIntNE(X509_NAME_cmp(a, b), 0);
+    X509_NAME_free(b);
+    b = NULL;
+    X509_NAME_free(a);
+    a = NULL;
+
+    /* OIDs that can't be put in dotted form. */
+    ExpectNotNull(a = test_x509_name_with_attr(uuidOid, (int)sizeof(uuidOid),
+        ASN_UTF8STRING, "AAA", 3, der, &derSz));
+    ExpectNotNull(X509_NAME_oneline(a, buf, (int)sizeof(buf)));
+    ExpectStrEQ(buf, "/CN=svc/#6990808080808001=AAA");
+    uuidOid[sizeof(uuidOid) - 1] = 2;
+    ExpectNotNull(b = test_x509_name_with_attr(uuidOid, (int)sizeof(uuidOid),
+        ASN_UTF8STRING, "AAA", 3, der, &derSz));
+    ExpectIntNE(X509_NAME_cmp(a, b), 0);
+    X509_NAME_free(b);
+    b = NULL;
+    X509_NAME_free(a);
+    a = NULL;
+
+    ExpectNull(a = test_x509_name_with_attr(shortOid, (int)sizeof(shortOid),
+        ASN_UTF8STRING, "AAA", 3, der, &derSz));
+    X509_NAME_free(a);
+    a = NULL;
+    ExpectNotNull(a = test_x509_name_with_attr(notTitleOid,
+        (int)sizeof(notTitleOid), ASN_UTF8STRING, "Dr", 2, der, &derSz));
+    ExpectIntLT(X509_NAME_get_index_by_NID(a, NID_title, -1), 0);
+    X509_NAME_free(a);
+    a = NULL;
+
+    /* Not known to the parser but have a NID. */
+    ExpectNotNull(a = test_x509_name_with_attr(titleOid, (int)sizeof(titleOid),
+        ASN_UTF8STRING, "Dr", 2, der, &derSz));
+    ExpectIntEQ(X509_NAME_get_index_by_NID(a, NID_title, -1), 1);
+    ExpectNotNull(X509_NAME_oneline(a, buf, (int)sizeof(buf)));
+    ExpectStrEQ(buf, "/CN=svc/title=Dr");
+#ifdef WOLFSSL_CERT_GEN
+    p = out;
+    ExpectIntEQ(i2d_X509_NAME(a, &p), derSz);
+    ExpectBufEQ(out, der, derSz);
+#endif
+    ExpectNotNull(b = test_x509_name_with_attr(descOid, (int)sizeof(descOid),
+        ASN_UTF8STRING, "Dr", 2, der, &derSz));
+    ExpectIntNE(X509_NAME_cmp(a, b), 0);
+#ifndef NO_BIO
+    ExpectIntEQ(X509_NAME_print_ex(bio, b, 0, XN_FLAG_FN_SN), 1);
+    XMEMSET(buf, 0, sizeof(buf));
+    ExpectIntGT(len = BIO_read(bio, buf, (int)sizeof(buf) - 1), 0);
+    ExpectStrEQ(buf, "CN=svc, description=Dr");
+    BIO_free(bio);
+#endif
+    X509_NAME_free(b);
+    X509_NAME_free(a);
+    X509_NAME_free(none);
+
+    for (i = 0; i < (int)(sizeof(nameAll) / sizeof(nameAll[0])); i++) {
+        a = NULL;
+        ExpectNotNull(a = test_x509_name_with_attr(nameAll[i].oid, 3,
+            ASN_UTF8STRING, "Jo", 2, der, &derSz));
+        ExpectIntEQ(X509_NAME_get_index_by_NID(a, nameAll[i].nid, -1), 1);
+    #ifdef WOLFSSL_CERT_GEN
+        p = out;
+        ExpectIntEQ(i2d_X509_NAME(a, &p), derSz);
+        ExpectBufEQ(out, der, derSz);
+    #endif
+        X509_NAME_free(a);
+    }
+#endif
+    return EXPECT_RESULT();
+}
+
+#if defined(TEST_HAVE_OOM) && defined(OPENSSL_EXTRA) && !defined(NO_CERTS)
+static int test_x509_name_attr_oom(const byte* oid, int failAt)
+{
+    X509_NAME* name;
+    X509_NAME* copy = NULL;
+    byte der[128];
+    int derSz = 0;
+
+    test_oom_arm(failAt);
+    name = test_x509_name_with_attr(oid, 3, ASN_UTF8STRING, "AAA", 3, der,
+        &derSz);
+    if (name != NULL) {
+        copy = X509_NAME_dup(name);
+    }
+    test_oom_arm(0);
+    X509_NAME_free(name);
+    X509_NAME_free(copy);
+    return copy != NULL;
+}
+
+static int test_x509_name_unknown_attr_oom_op(int failAt)
+{
+    return test_x509_name_attr_oom(test_x509_name_oid_orgid, failAt);
+}
+
+/* Not known to the parser but has a NID. */
+static int test_x509_name_title_oom_op(int failAt)
+{
+    static const byte titleOid[] = { 0x55, 0x04, 0x0C };
+
+    return test_x509_name_attr_oom(titleOid, failAt);
+}
+#endif
+
+/* Every failed allocation while decoding and copying is reported. */
+int test_wolfSSL_X509_NAME_unknown_attr_oom(void)
+{
+    EXPECT_DECLS;
+#if defined(TEST_HAVE_OOM) && defined(OPENSSL_EXTRA) && !defined(NO_CERTS)
+    ExpectIntGT(test_oom_sweep(test_x509_name_unknown_attr_oom_op, 100), 0);
+    ExpectIntGT(test_oom_sweep(test_x509_name_title_oom_op, 100), 0);
+#endif
+    return EXPECT_RESULT();
+}
+
+/* The number of entries and the length of the text. */
+int test_wolfSSL_X509_NAME_unknown_attr_limits(void)
+{
+    EXPECT_DECLS;
+#if defined(OPENSSL_EXTRA) && !defined(NO_CERTS)
+    /* RDNs of 38 bytes in a SEQUENCE with a two byte length. */
+    byte der[4 + (WC_MAX_NAME_ENTRIES + 1) * 38];
+    char val[27];
+    unsigned char* p;
+    X509_NAME* name = NULL;
+    char* str = NULL;
+    int idx = 4;
+    int fullSz = 0;
+    int i;
+
+    XMEMSET(val, 'v', sizeof(val));
+    for (i = 0; i < WC_MAX_NAME_ENTRIES + 1; i++) {
+        fullSz = idx - 4;
+        idx = test_x509_name_add_rdn(der, idx, test_x509_name_oid_orgid, 3,
+            ASN_UTF8STRING, val, (int)sizeof(val));
+    }
+    ExpectIntEQ(idx, (int)sizeof(der));
+    der[0] = ASN_SEQUENCE | ASN_CONSTRUCTED;
+    der[1] = 0x82;
+
+    der[2] = (byte)(fullSz >> 8);
+    der[3] = (byte)fullSz;
+    p = der;
+    ExpectNotNull(name = d2i_X509_NAME(NULL, &p, fullSz + 4));
+    ExpectIntEQ(X509_NAME_entry_count(name), WC_MAX_NAME_ENTRIES);
+#if defined(XSNPRINTF) && !defined(WOLFSSL_STATIC_MEMORY)
+    /* "2.5.4.97=" and the value of each, with ", " between. */
+    ExpectNotNull(str = wolfSSL_X509_get_name_oneline(name, NULL, 0));
+    ExpectIntEQ(XSTRLEN(str), WC_MAX_NAME_ENTRIES * (9 + 27 + 2) - 2);
+    XFREE(str, NULL, DYNAMIC_TYPE_OPENSSL);
+#endif
+    (void)str;
+    X509_NAME_free(name);
+    name = NULL;
+
+    /* One more than fits is an error rather than left out of the name. */
+    der[2] = (byte)((fullSz + 38) >> 8);
+    der[3] = (byte)(fullSz + 38);
+    p = der;
+    ExpectNull(name = d2i_X509_NAME(NULL, &p, fullSz + 38 + 4));
+    X509_NAME_free(name);
+#endif
+    return EXPECT_RESULT();
+}
+
+#if defined(OPENSSL_ALL) && defined(WOLFSSL_CERT_GEN) && !defined(NO_CERTS) && \
+    defined(HAVE_ECC) && defined(USE_CERT_BUFFERS_256) && !defined(NO_SHA256)
+static X509* test_x509_name_sign_cert(X509_NAME* subject, X509_NAME* issuer,
+    EVP_PKEY* key)
+{
+    X509* x509 = X509_new();
+
+    if ((x509 == NULL) || (X509_set_subject_name(x509, subject) != 1) ||
+            (X509_set_issuer_name(x509, issuer) != 1) ||
+            (X509_set_pubkey(x509, key) != 1) ||
+            (X509_gmtime_adj(X509_getm_notBefore(x509), 0) == NULL) ||
+            (X509_gmtime_adj(X509_getm_notAfter(x509), 86400) == NULL) ||
+            (X509_sign(x509, key, EVP_sha256()) <= 0)) {
+        X509_free(x509);
+        x509 = NULL;
+    }
+    return x509;
+}
+#endif
+
+/* An issuer whose name differs only in the attribute isn't the issuer. */
+int test_wolfSSL_X509_NAME_unknown_attr_issuer(void)
+{
+    EXPECT_DECLS;
+#if defined(OPENSSL_ALL) && defined(WOLFSSL_CERT_GEN) && !defined(NO_CERTS) && \
+    defined(HAVE_ECC) && defined(USE_CERT_BUFFERS_256) && !defined(NO_SHA256)
+    const unsigned char* pKey = ecc_clikey_der_256;
+    EVP_PKEY* key = NULL;
+    X509_NAME* a = NULL;
+    X509_NAME* b = NULL;
+    X509_NAME* leafName = NULL;
+    X509* caA = NULL;
+    X509* caB = NULL;
+    X509* leaf = NULL;
+    byte der[128];
+    int derSz = 0;
+
+    ExpectNotNull(a = test_x509_name_with_attr(test_x509_name_oid_orgid, 3,
+        ASN_UTF8STRING, "AAA", 3, der, &derSz));
+    ExpectNotNull(b = test_x509_name_with_attr(test_x509_name_oid_orgid, 3,
+        ASN_UTF8STRING, "BBB", 3, der, &derSz));
+    ExpectNotNull(leafName = test_x509_name_with_attr(NULL, 0, 0, NULL, 0, der,
+        &derSz));
+    ExpectNotNull(key = d2i_PrivateKey(EVP_PKEY_EC, NULL, &pKey,
+        sizeof_ecc_clikey_der_256));
+    ExpectNotNull(caA = test_x509_name_sign_cert(a, a, key));
+    ExpectNotNull(caB = test_x509_name_sign_cert(b, b, key));
+    ExpectNotNull(leaf = test_x509_name_sign_cert(leafName, a, key));
+
+    /* The generated certificate has the attribute. */
+    ExpectIntEQ(X509_NAME_cmp(X509_get_subject_name(caA), a), 0);
+    ExpectIntEQ(X509_NAME_cmp(X509_get_issuer_name(leaf), a), 0);
+
+    ExpectIntEQ(X509_check_issued(caA, leaf), X509_V_OK);
+    ExpectIntEQ(X509_check_issued(caB, leaf),
+        X509_V_ERR_SUBJECT_ISSUER_MISMATCH);
+    ExpectIntEQ(X509_check_issued(leaf, leaf),
+        X509_V_ERR_SUBJECT_ISSUER_MISMATCH);
+
+    X509_free(leaf);
+    X509_free(caB);
+    X509_free(caA);
+    EVP_PKEY_free(key);
+    X509_NAME_free(leafName);
+    X509_NAME_free(b);
+    X509_NAME_free(a);
+#endif
+    return EXPECT_RESULT();
+}
+
+/* The names of a certificate, with only the small X509 API needed. */
+int test_wolfSSL_X509_NAME_unknown_attr_cert(void)
+{
+    EXPECT_DECLS;
+#if (defined(OPENSSL_EXTRA) || defined(OPENSSL_EXTRA_X509_SMALL)) && \
+    !defined(NO_CERTS) && defined(HAVE_ECC) && !defined(NO_SHA256) && \
+    !defined(WOLFSSL_STATIC_MEMORY)
+    /* Self-signed, CN=svc and 2.5.4.97=AAA. */
+    static const byte cert[] = {
+        0x30, 0x82, 0x01, 0x20, 0x30, 0x81, 0xc6, 0x02, 0x01, 0x01, 0x30, 0x0a,
+        0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30, 0x1c,
+        0x31, 0x0c, 0x30, 0x0a, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x03, 0x73,
+        0x76, 0x63, 0x31, 0x0c, 0x30, 0x0a, 0x06, 0x03, 0x55, 0x04, 0x61, 0x0c,
+        0x03, 0x41, 0x41, 0x41, 0x30, 0x1e, 0x17, 0x0d, 0x32, 0x36, 0x31, 0x32,
+        0x32, 0x34, 0x31, 0x39, 0x31, 0x30, 0x33, 0x34, 0x5a, 0x17, 0x0d, 0x33,
+        0x36, 0x31, 0x32, 0x32, 0x31, 0x31, 0x39, 0x31, 0x30, 0x33, 0x34, 0x5a,
+        0x30, 0x1c, 0x31, 0x0c, 0x30, 0x0a, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c,
+        0x03, 0x73, 0x76, 0x63, 0x31, 0x0c, 0x30, 0x0a, 0x06, 0x03, 0x55, 0x04,
+        0x61, 0x0c, 0x03, 0x41, 0x41, 0x41, 0x30, 0x59, 0x30, 0x13, 0x06, 0x07,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48,
+        0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0xda, 0x03, 0xc8,
+        0xc9, 0xf8, 0x0c, 0xbb, 0xb5, 0x33, 0x4b, 0x80, 0x9a, 0xcc, 0xd5, 0x95,
+        0x1d, 0x0d, 0x6f, 0x4d, 0xce, 0x3a, 0xd4, 0xed, 0x63, 0xe6, 0xcb, 0x84,
+        0xb2, 0x02, 0x74, 0x06, 0xa1, 0xea, 0x45, 0x02, 0xd8, 0xc7, 0xff, 0xe2,
+        0x0a, 0xc2, 0xbc, 0x02, 0x02, 0x03, 0x4c, 0x1e, 0xd9, 0x36, 0xb3, 0x2e,
+        0xa8, 0x96, 0xf1, 0x20, 0x6e, 0x95, 0x07, 0x9b, 0xb5, 0xd8, 0xdc, 0x23,
+        0x4c, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03,
+        0x02, 0x03, 0x49, 0x00, 0x30, 0x46, 0x02, 0x21, 0x00, 0xaa, 0x55, 0x2a,
+        0x45, 0x2e, 0x16, 0xf2, 0x1d, 0x19, 0x4c, 0x77, 0x66, 0x3b, 0x7e, 0x5e,
+        0x5e, 0xad, 0xac, 0x4e, 0xae, 0xb1, 0x4d, 0xa0, 0xf4, 0x73, 0x07, 0x89,
+        0x74, 0xcb, 0x1c, 0x3f, 0xb5, 0x02, 0x21, 0x00, 0x84, 0xe0, 0xaa, 0xe8,
+        0x6f, 0x44, 0xdb, 0xe4, 0x41, 0x78, 0x31, 0x95, 0x2f, 0xfc, 0xc4, 0x65,
+        0x7a, 0xed, 0xc0, 0x67, 0x0c, 0x8b, 0x1c, 0xc7, 0xd4, 0xd9, 0xf9, 0x86,
+        0xa4, 0xf5, 0x1f, 0x99
+    };
+    WOLFSSL_X509* x509 = NULL;
+    WOLFSSL_X509_NAME* name = NULL;
+    char* str = NULL;
+
+    ExpectNotNull(x509 = wolfSSL_X509_d2i(NULL, cert, (int)sizeof(cert)));
+    ExpectNotNull(name = wolfSSL_X509_get_subject_name(x509));
+    ExpectIntEQ(wolfSSL_X509_NAME_entry_count(name), 2);
+    ExpectNotNull(str = wolfSSL_X509_NAME_oneline(name, NULL, 0));
+    ExpectStrEQ(str, "/CN=svc/2.5.4.97=AAA");
+    XFREE(str, NULL, DYNAMIC_TYPE_OPENSSL);
+    wolfSSL_X509_free(x509);
+#endif
+    return EXPECT_RESULT();
+}

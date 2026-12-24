@@ -2272,6 +2272,10 @@ int wolfSSL_ASN1_get_object(const unsigned char **in, long *len, int *tag,
     return ret;
 }
 
+#endif /* OPENSSL_EXTRA || WOLFSSL_WPAS_SMALL */
+
+#if defined(OPENSSL_EXTRA) || defined(OPENSSL_EXTRA_X509_SMALL) || \
+    defined(WOLFSSL_WPAS_SMALL)
 int wolfssl_asn1_obj_set(WOLFSSL_ASN1_OBJECT* obj, const byte* der, word32 len,
         int addHdr)
 {
@@ -2301,7 +2305,9 @@ int wolfssl_asn1_obj_set(WOLFSSL_ASN1_OBJECT* obj, const byte* der, word32 len,
     obj->dynamic |= WOLFSSL_ASN1_DYNAMIC_DATA;
     return WOLFSSL_SUCCESS;
 }
+#endif /* OPENSSL_EXTRA || OPENSSL_EXTRA_X509_SMALL || WOLFSSL_WPAS_SMALL */
 
+#if defined(OPENSSL_EXTRA) || defined(WOLFSSL_WPAS_SMALL)
 /* Write out DER encoding of ASN.1 NULL.
  *
  * When pp is NULL, length is returned.
@@ -6252,7 +6258,8 @@ int wc_OBJ_sn2nid(const char *sn)
      *
      * o ASN1 object to get NID of
      *
-     * Return NID on success and a negative value on failure
+     * Return NID on success, WC_NID_undef for a name attribute without one and
+     * a negative value on failure
      */
     int wolfSSL_OBJ_obj2nid(const WOLFSSL_ASN1_OBJECT *o)
     {
@@ -6320,7 +6327,12 @@ int wc_OBJ_sn2nid(const char *sn)
         }
 
         /* OID sums are not unique so match on encoding too. */
-        return oid2nid_ex(oid, o->grp, der, derSz);
+        ret = oid2nid_ex(oid, o->grp, der, derSz);
+        if ((ret < 0) && (o->grp == oidCertNameType)) {
+            /* Certificate names have attributes without a NID. */
+            ret = WC_NID_undef;
+        }
+        return ret;
     }
 
     /* Return the corresponding NID for the long name <ln>

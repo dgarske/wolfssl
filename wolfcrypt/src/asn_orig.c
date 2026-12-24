@@ -2057,6 +2057,7 @@ static int GetCertName(DecodedCert* cert, char* full, byte* hash, int nameType,
                 && !defined(WOLFCRYPT_ONLY)
          int        nid = WC_NID_undef;
          int        enc;
+         word32     oidIdx;
     #endif /* OPENSSL_EXTRA */
 
         if (GetSet(input, &srcIdx, &dummy, maxIdx) < 0) {
@@ -2079,6 +2080,11 @@ static int GetCertName(DecodedCert* cert, char* full, byte* hash, int nameType,
         #endif /* OPENSSL_EXTRA */
             return ret;
         }
+
+    #if (defined(OPENSSL_EXTRA) || defined(OPENSSL_EXTRA_X509_SMALL)) && \
+        !defined(WOLFCRYPT_ONLY)
+        oidIdx = srcIdx;
+    #endif /* OPENSSL_EXTRA */
 
         /* make sure there is room for joint */
         if ((srcIdx + sizeof(joint)) > (word32)maxIdx) {
@@ -2644,6 +2650,10 @@ static int GetCertName(DecodedCert* cert, char* full, byte* hash, int nameType,
         }
         #if (defined(OPENSSL_EXTRA) || defined(OPENSSL_EXTRA_X509_SMALL)) && \
             !defined(WOLFCRYPT_ONLY)
+        if (id == 0) {
+            /* Encoding isn't kept above for an unknown attribute. */
+            b = input[oidIdx + (word32)oidSz];
+        }
         switch (b) {
             case CTC_UTF8:
                 enc = WOLFSSL_MBSTRING_UTF8;
@@ -2656,12 +2666,10 @@ static int GetCertName(DecodedCert* cert, char* full, byte* hash, int nameType,
                 enc = WOLFSSL_MBSTRING_UTF8;
         }
 
-        if (nid != WC_NID_undef) {
-            if (X509NameAddDecodedEntry(dName, nid, enc, &input[srcIdx],
-                            strLen) != WOLFSSL_SUCCESS) {
-                wolfSSL_X509_NAME_free(dName);
-                return ASN_PARSE_E;
-            }
+        if (X509NameAddDecodedEntry(dName, nid, &input[oidIdx], (word32)oidSz,
+                        enc, &input[srcIdx], strLen) != WOLFSSL_SUCCESS) {
+            wolfSSL_X509_NAME_free(dName);
+            return ASN_PARSE_E;
         }
         #endif /* OPENSSL_EXTRA */
         srcIdx += (word32)strLen;

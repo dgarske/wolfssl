@@ -2330,6 +2330,16 @@ int test_certificate_authorities_certificate_request(void) {
             "/C=US/ST=Montana/L=Bozeman/O=Sawtooth/OU=Consulting"
                 "/CN=www.wolfssl.com/emailAddress=facts@wolfssl.com"
         };
+        /* CN=svc and 2.5.4.97=AAA, an attribute the parser doesn't know. */
+        byte unknownAttr[] = {
+            0x30, 0x1C,
+            0x31, 0x0C, 0x30, 0x0A, 0x06, 0x03, 0x55, 0x04, 0x03,
+            0x0C, 0x03, 0x73, 0x76, 0x63,
+            0x31, 0x0C, 0x30, 0x0A, 0x06, 0x03, 0x55, 0x04, 0x61,
+            0x0C, 0x03, 0x41, 0x41, 0x41
+        };
+        unsigned char *unknownPtr = unknownAttr;
+        X509_NAME *unknownName = NULL;
 
         if (EXPECT_FAIL())
             break;
@@ -2389,6 +2399,13 @@ int test_certificate_authorities_certificate_request(void) {
             wolfSSL_X509_NAME_free(name);
             name = NULL;
         }
+        ExpectNotNull(unknownName = wolfSSL_d2i_X509_NAME(NULL, &unknownPtr,
+                    (long)sizeof(unknownAttr)));
+        ExpectIntEQ(3, wolfSSL_sk_X509_NAME_push(names1, unknownName));
+        if (EXPECT_FAIL()) {
+            wolfSSL_X509_NAME_free(unknownName);
+            unknownName = NULL;
+        }
         wolfSSL_sk_X509_NAME_free(names2);
         names2 = wolfSSL_load_client_CA_file(caCertFile);
         ExpectNotNull(names2);
@@ -2397,7 +2414,7 @@ int test_certificate_authorities_certificate_request(void) {
         wolfSSL_set0_CA_list(ssl_srv, names2);
         ExpectNotNull(names1 = wolfSSL_get_client_CA_list(ssl_srv));
         ExpectNotNull(names2 = wolfSSL_get0_CA_list(ssl_srv));
-        ExpectIntEQ(2, wolfSSL_sk_X509_NAME_num(names1));
+        ExpectIntEQ(3, wolfSSL_sk_X509_NAME_num(names1));
         ExpectIntEQ(1, wolfSSL_sk_X509_NAME_num(names2));
 
 #if !defined(NO_DH)
@@ -2412,14 +2429,18 @@ int test_certificate_authorities_certificate_request(void) {
 
         ExpectNotNull(cb_arg.names1);
         ExpectNotNull(cb_arg.names2);
-        ExpectIntEQ(2, wolfSSL_sk_X509_NAME_num(cb_arg.names1));
-        ExpectIntEQ(2, wolfSSL_sk_X509_NAME_num(cb_arg.names2));
+        ExpectIntEQ(3, wolfSSL_sk_X509_NAME_num(cb_arg.names1));
+        ExpectIntEQ(3, wolfSSL_sk_X509_NAME_num(cb_arg.names2));
 
         if (EXPECT_SUCCESS()) {
             ExpectStrEQ(wolfSSL_sk_X509_NAME_value(cb_arg.names1, 0)->name,
                     expected_names[0]);
             ExpectStrEQ(wolfSSL_sk_X509_NAME_value(cb_arg.names1, 1)->name,
                     expected_names[1]);
+            /* The whole name is compared, as when looking for the issuer. */
+            ExpectIntEQ(X509_NAME_cmp(
+                    wolfSSL_sk_X509_NAME_value(cb_arg.names1, 2),
+                    unknownName), 0);
         }
 
         wolfSSL_shutdown(ssl_cli);

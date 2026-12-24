@@ -2937,6 +2937,8 @@ WOLFSSL_LOCAL int wc_EncodeName(EncodedName* name, const char* nameStr,
         char nameType, byte type);
 WOLFSSL_LOCAL int wc_EncodeNameCanonical(EncodedName* name, const char* nameStr,
                                 char nameType, byte type);
+WOLFSSL_LOCAL int wc_EncodeNameOid(EncodedName* name, const byte* oid,
+        word32 oidSz, byte tag, const byte* val, word32 valSz);
 
 #if defined(HAVE_ECC) || !defined(NO_DSA)
     /* ASN sig helpers */

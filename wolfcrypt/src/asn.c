@@ -16251,9 +16251,8 @@ static int GetRDN(DecodedCert* cert, char* full, word32* idx, int* nid,
  *
  * @param [in, out] dName    X509_NAME to add to. NULL when the X509_NAME is
  *                           not being built.
- * @param [in]      nid      OpenSSL NID of the attribute type. 0 when unknown,
- *                           in which case nothing is added.
- * @param [in]      val      Parsed attribute value (rdnChoice data).
+ * @param [in]      nid      OpenSSL NID of the attribute type. 0 when unknown.
+ * @param [in]      dataASN  Decoded data of RDN. Expected rdnASN type.
  * @param [in, out] entries  Number of entries the X509_NAME would hold. Used
  *                           when dName is NULL.
  * @return  0 on success.
@@ -16261,17 +16260,20 @@ static int GetRDN(DecodedCert* cert, char* full, word32* idx, int* nid,
  *          added.
  */
 #ifdef WOLFSSL_X509_NAME_AVAILABLE
-static int AddRDNToName(WOLFSSL_X509_NAME* dName, int nid, ASNGetData* val,
+static int AddRDNToName(WOLFSSL_X509_NAME* dName, int nid, ASNGetData* dataASN,
     int* entries)
 {
     int ret = 0;
     int enc;
+    const byte* oid;
+    word32 oidSz;
     const byte* str;
     word32 strLen;
-    byte   tag = val->tag;
+    byte   tag = dataASN[RDNASN_IDX_ATTR_VAL].tag;
 
-    /* Get string reference. */
-    GetASN_GetRef(val, &str, &strLen);
+    /* Get type OID and string reference. */
+    GetASN_OIDData(&dataASN[RDNASN_IDX_ATTR_TYPE], &oid, &oidSz);
+    GetASN_GetRef(&dataASN[RDNASN_IDX_ATTR_VAL], &str, &strLen);
 
     /* Strip the BIT STRING unused-bits count octet before the length check
      * below. GetRDN() has already validated the tag and that the value is
@@ -16307,14 +16309,14 @@ static int AddRDNToName(WOLFSSL_X509_NAME* dName, int nid, ASNGetData* val,
             WOLFSSL_MSG("Unknown encoding type, default UTF8");
             enc = WOLFSSL_MBSTRING_UTF8;
     }
-    if ((nid != 0) && (dName != NULL)) {
+    if (dName != NULL) {
         /* Add an entry to the X509_NAME. */
-        if (X509NameAddDecodedEntry(dName, nid, enc, str, (int)strLen) !=
-                WOLFSSL_SUCCESS) {
+        if (X509NameAddDecodedEntry(dName, nid, oid, oidSz, enc, str,
+                (int)strLen) != WOLFSSL_SUCCESS) {
             ret = ASN_PARSE_E;
         }
     }
-    else if (nid != 0) {
+    else {
         /* Fail when the X509_NAME, built later by GetCertX509Name(), can't
          * hold all the entries - as when it is built now. */
         if (++(*entries) > MAX_NAME_ENTRIES) {
@@ -16405,8 +16407,7 @@ static int GetCertNameRDNs(DecodedCert* cert, char* full, word32* fullIdx,
          * GetCertX509Name() builds it on demand when parsing skipped it,
          * but the checks are always done. */
         if (ret == 0) {
-            ret = AddRDNToName(dName, nid, &dataASN[RDNASN_IDX_ATTR_VAL],
-                               &nameEntries);
+            ret = AddRDNToName(dName, nid, dataASN, &nameEntries);
         }
     #endif
 
@@ -16428,9 +16429,7 @@ static int GetCertNameRDNs(DecodedCert* cert, char* full, word32* fullIdx,
             }
         #ifdef WOLFSSL_X509_NAME_AVAILABLE
             if (ret == 0) {
-                ret = AddRDNToName(dName, nid,
-                                   &dataASN[RDNASN_IDX_ATTR_VAL],
-                                   &nameEntries);
+                ret = AddRDNToName(dName, nid, dataASN, &nameEntries);
             }
         #endif
         }
@@ -31738,6 +31737,49 @@ int wc_EncodeNameCanonical(EncodedName* name, const char* nameStr,
 {
     return EncodeName(name, nameStr, (byte)nameType, type,
         ASN_UTF8STRING, NULL);
+}
+
+/* Encode one attribute of a name with the type given as an OID.
+ *
+ * @param [out] name   Structure to hold result of encoding.
+ * @param [in]  oid    OID of attribute type, content bytes only.
+ * @param [in]  oidSz  Length of OID in bytes.
+ * @param [in]  tag    ASN.1 tag of value.
+ * @param [in]  val    Value of attribute.
+ * @param [in]  valSz  Length of value in bytes.
+ * @return  Length of encoding on success.
+ * @return  BUFFER_E when the encoding is too big for name.
+ */
+int wc_EncodeNameOid(EncodedName* name, const byte* oid, word32 oidSz, byte tag,
+    const byte* val, word32 valSz)
+{
+    word32 idx;
+    word32 attrSz;
+    word32 seqSz;
+    word32 sz;
+
+    attrSz = (word32)SetObjectId((int)oidSz, NULL) + oidSz +
+             ASN_TAG_SZ + SetLength(valSz, NULL) + valSz;
+    seqSz = SetSequence(attrSz, NULL) + attrSz;
+    sz = SetSet(seqSz, NULL) + seqSz;
+    if (sz > (word32)sizeof(name->encoded)) {
+        return BUFFER_E;
+    }
+
+    idx = SetSet(seqSz, name->encoded);
+    idx += SetSequence(attrSz, name->encoded + idx);
+    idx += (word32)SetObjectId((int)oidSz, name->encoded + idx);
+    XMEMCPY(name->encoded + idx, oid, oidSz);
+    idx += oidSz;
+    name->encoded[idx++] = tag;
+    idx += SetLength(valSz, name->encoded + idx);
+    XMEMCPY(name->encoded + idx, val, valSz);
+
+    name->type = 0;
+    name->totalLen = (int)sz;
+    name->used = 1;
+
+    return (int)sz;
 }
 #endif /* WOLFSSL_CERT_GEN || OPENSSL_EXTRA || OPENSSL_EXTRA_X509_SMALL */
 
